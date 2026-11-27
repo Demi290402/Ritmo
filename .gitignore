@@ -1,0 +1,23 @@
+# Dati e credenziali personali
+.env
+.env.*
+!.env.example
+!.env.server.example
+fixtures/private/
+references/*.png
+references/*.jpg
+references/*.jpeg
+references/*.webp
+references/*.html
+references/*.mp4
+backups/
+exports/
+
+# Output di sviluppo
+node_modules/
+dist/
+coverage/
+test-results/
+playwright-report/
+.supabase/
+*.tsbuildinfo

@@ -1,0 +1,44 @@
+Ricostruisci Ritmo come vera webapp mobile first e PWA, usando questa cartella come specifica di progetto. Sto sostituendo una preview Emergent di cui possiedo schermate e requisiti ma non il codice sorgente. Non è un progetto da esportare o un repository da migrare: crea una nuova implementazione indipendente e utilizzabile.
+
+Prima di scrivere codice leggi AGENTS.md, docs/SPEC_RITMO.md, docs/ARCHITETTURA_SUPABASE.md, docs/VERIFICHE.md e references/MAPPA_SCHERMATE.md. Gli asset originali sono in assets/. Il mio Excel e la mia guida PDF sono in fixtures/private/: usali come casi di prova privati, senza inserirli nel bundle pubblico o nei seed di altri utenti. Se aggiungo le schermate nella cartella references/, confronta il risultato anche con quelle.
+
+Voglio preservare l'identità di Ritmo: italiano, verde bosco #24563D, fondo caldo #F6F4EE, logo R originale, tipografia leggibile, superfici avorio, bordi sottili, accenti terracotta, navigazione inferiore Oggi / Alimentazione / Allenamento / Corpo / Giornata. Amici, Documenti e Profilo sono accessi secondari in alto. Cura mobile, desktop, accessibilità e animazioni brevi. Non trasformarla in una dashboard generica né in un chatbot. Le schermate sono riferimenti visivi; messaggi di errore, dati di prova e incoerenze non devono essere riprodotti come comportamento.
+
+Stack di partenza: React + TypeScript + Vite; Supabase Postgres, Auth e Storage; frontend distribuibile come sito statico con HTTPS. Preferisci librerie mantenute, poco codice duplicato e dipendenze motivate. Antigravity è lo strumento di sviluppo: il funzionamento dell'app pubblicata deve essere indipendente dalla sessione dell'agente e da Emergent.
+
+Requisiti da conservare lungo tutto il progetto:
+- Accesso rapido Google + email/password, recupero password e sessioni persistenti, usando Supabase Auth. Non riutilizzare segreti o autenticazione Emergent.
+- Oggi: prossimo pasto, registra come pianificato, modifica/fuori casa, macro previsto/reale/obiettivo, acqua, allenamento, priorità e riepilogo settimanale.
+- Alimentazione: piano settimanale scambiabile, ricette con ingredienti e foto, alimenti modificabili, calendario mensile, diario reale separato dal piano.
+- Spesa: fabbisogni, dispensa, confezioni, costo consumato, previsione di cassa, acquisti reali, prezzi modificabili, extra e sostituzioni, storico negozi, confronto mesi e budget mensile. Fotografia scontrino con verifica e conferma prima della registrazione.
+- Allenamento: schede, giorni, serie/ripetizioni/kg, sessioni parziali, timer recupero, fatica, storico, grafici carichi e record personali; cardio con unità chiare.
+- Corpo: peso, composizione corporea, circonferenze e foto private, fonti e date delle misurazioni. Nessuna stima della massa grassa da foto o correzione automatica della dieta.
+- Giornata: attività, fasce e blocchi orari, durata, categorie, cose da organizzare, fino a tre priorità riportate in Oggi, modelli ufficio/casa/studio e acqua condivisa con Oggi.
+- Documenti: archivio privato persistente; parsing di Excel/CSV/PDF/DOCX/testo/JSON e immagini supportate; altri formati archiviabili entro i limiti dichiarati, senza fingere di saperli interpretare. Anteprima, provenienza, conferma, deduplicazione e import della guida PDF per proporre obiettivi da confermare.
+- Sociale: ricerca username, codice amico e link invito, richieste di amicizia, condivisione selettiva per categoria, applausi, commenti brevi e copia di una ricetta condivisa con ingredienti. Diario pasti, spesa, documenti e misure dettagliate restano privati.
+- PWA: installazione ove supportata, guida specifica per dispositivo, offline reale per dati già salvati, coda di modifiche senza duplicati, sincronizzazione e conflitti visibili. Promemoria pasti/allenamento/acqua tramite Web Push, con consenso e configurazione server reali.
+- Profilo: dati e obiettivi manuali, tema, impostazioni notifiche per dispositivo, inviti, export Excel, backup JSON ripristinabile e cancellazione account/dati.
+
+Vincoli sui dati:
+1. Un pasto previsto non è mangiato; un giorno senza registrazioni non vale zero calorie; un pasto saltato è uno stato esplicito.
+2. L'acquisto effettivo è una transazione datata, non una spunta con prezzo corrente. Non sommare previsione, acquisti e costo consumato. Cambiare il catalogo non riscrive il passato.
+3. Calcoli di macro, porzioni, prezzi, confronti e statistiche sono deterministici. Usa AI soltanto per estrazioni/interpretazioni necessarie, con anteprima e conferma.
+4. RLS e autorizzazioni Storage devono proteggere ogni utente anche contro richieste API dirette. Le condivisioni tra amici hanno regole server, non solo interruttori nell'interfaccia.
+5. Chiavi segrete esclusivamente nel backend; nel frontend solo URL Supabase, publishable key e configurazioni pubbliche. Non chiedere di incollare segreti nella chat.
+6. AI disattivata finché non è configurata: parsing Excel, inserimento manuale e funzioni quotidiane devono funzionare comunque. Nessuna dipendenza da crediti Emergent. Modello Gemini configurabile e verificato nella documentazione corrente, senza fissare nomi storici non disponibili.
+
+Procedi per milestone funzionanti, senza perdere i requisiti successivi:
+M1. Fondazioni + Supabase + login + Oggi/Alimentazione + import completo Excel con anteprima e conferma.
+M2. Acquisti reali, dispensa, prezzi, budget, confronto negozi, calendario e riepilogo settimanale.
+M3. Allenamento, Corpo, Giornata e profilo completo.
+M4. Documenti avanzati, guida PDF, foto/scontrini AI e funzionalità sociali.
+M5. Offline/sincronizzazione, installazione, push, export/ripristino e verifica finale.
+Progetta da M1 idempotenza, dati per utente, file privati e compatibilità offline; non aggiungerli alla fine come semplici banner.
+
+In questa sessione completa M1 e avvia l'app in locale, non limitarti a descrivere un piano. Crea subito docs/STATO_PROGETTO.md con l'intero inventario e aggiorna gli stati in: da fare / in sviluppo / implementato / verificato / richiede configurazione. Una voce è verificata solo con una prova descritta. Non dichiarare completata l'intera app alla fine di M1.
+
+Produci un piano breve e poi implementa. Risolvi autonomamente le scelte tecniche ordinarie; chiedi solo informazioni mancanti che bloccano il lavoro. Se mancano credenziali, prepara codice, migrazioni, test locali e istruzioni precise senza simulare salvataggi cloud. Usa un Supabase locale se disponibile; altrimenti marca le prove cloud non eseguite. I dati demo devono essere espliciti e separati dagli utenti reali.
+
+Consegna codice, migrazioni SQL versionate con RLS, .env.example senza segreti, istruzioni di avvio e configurazione, test significativi dei calcoli/import/permessi, build verificata e un riepilogo di ciò che funziona realmente. Per M1 importa il file fixtures/private/Piano_alimentare_Demi.xlsx e confronta conteggi e totali con fixtures/private/expected_import.json. Non servono chiamate AI per questo Excel.
+
+Prepara le istruzioni per la pubblicazione, ma non attivare servizi a pagamento né pubblicare dati personali. A fine milestone indica il comando o il messaggio esatto per continuare con la successiva, senza ricominciare il progetto e senza perdere quanto già verificato.

@@ -1,0 +1,101 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const ROOT = process.cwd();
+const MIGRATIONS_DIR = resolve(ROOT, 'supabase/migrations');
+
+function readAllMigrations(): string {
+  const files = readdirSync(MIGRATIONS_DIR)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  return files.map((f) => readFileSync(join(MIGRATIONS_DIR, f), 'utf-8')).join('\n\n');
+}
+
+function collectSourceFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(full));
+    } else if (/\.(ts|tsx|js|jsx|css|html)$/.test(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (P01–P03, P06, P08)', () => {
+  const sql = readAllMigrations();
+
+  it('Tutte le tabelle esposte in public.* hanno ENABLE e FORCE ROW LEVEL SECURITY + REVOKE da anon', () => {
+    const tableMatches = Array.from(sql.matchAll(/create table if not exists public\.([a-z0-9_]+)/gi));
+    const tables = tableMatches.map((m) => m[1]);
+    expect(tables.length).toBeGreaterThanOrEqual(13);
+
+    for (const tbl of tables) {
+      expect(sql).toMatch(new RegExp(`alter table public\\.${tbl} enable row level security;`, 'i'));
+      expect(sql).toMatch(new RegExp(`alter table public\\.${tbl} force row level security;`, 'i'));
+      expect(sql).toMatch(new RegExp(`revoke all on public\\.${tbl} from anon, public;`, 'i'));
+    }
+  });
+
+  it('Nessuna policy usa scorciatoie auth.uid() is null o using (true) su tabelle private', () => {
+    const sqlNoComments = sql.replace(/--.*$/gm, '');
+    expect(sqlNoComments.toLowerCase()).not.toContain('auth.uid() is null');
+    expect(sqlNoComments.toLowerCase()).not.toContain('using (true)');
+  });
+
+  it('Le tabelle figlie usano chiavi esterne composte (user_id, ...) per impedire riferimenti cross-utente (P02)', () => {
+    expect(sql).toMatch(/foreign key \(user_id, recipe_id\) references public\.recipes\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, food_id\) references public\.foods\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, meal_plan_id\) references public\.meal_plans\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, planned_meal_id\) references public\.planned_meals\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, meal_log_id\) references public\.meal_logs\(user_id, id\)/i);
+  });
+
+  it('I bucket Storage sono privati (public = false) e vincolati alla cartella {user_id}/ (P03)', () => {
+    expect(sql).toMatch(/'ritmo-documents',\s*'ritmo-documents',\s*false/i);
+    expect(sql).toMatch(/'ritmo-media',\s*'ritmo-media',\s*false/i);
+    expect(sql).toMatch(/\(storage\.foldername\(name\)\)\[1\]\s*=\s*\(select auth\.uid\(\)\)::text/i);
+  });
+
+  it('Tutte le RPC applicative usano SECURITY INVOKER e search_path fissato (P08)', () => {
+    const rpcFile = readFileSync(
+      join(MIGRATIONS_DIR, '202611270003_m1_rpc_transactions.sql'),
+      'utf-8',
+    );
+    expect(rpcFile.toLowerCase()).not.toContain('security definer');
+    expect(rpcFile.toLowerCase()).toContain('security invoker');
+    expect(rpcFile.toLowerCase()).toContain('set search_path = public');
+  });
+
+  it('P06: nessuna secret key nel frontend o in .env.example e nessun riferimento a fixtures/private in src/ o public/', () => {
+    const envExample = readFileSync(resolve(ROOT, '.env.example'), 'utf-8');
+    const envActiveLines = envExample
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0 && !line.trim().startsWith('#'))
+      .join('\n');
+    expect(envActiveLines).not.toMatch(/GEMINI_API_KEY|VAPID_PRIVATE_KEY|SERVICE_ROLE|SECRET_KEY|PASSWORD/i);
+
+    const gitignore = readFileSync(resolve(ROOT, '.gitignore'), 'utf-8');
+    expect(gitignore).toContain('fixtures/private/');
+
+    const srcFiles = collectSourceFiles(resolve(ROOT, 'src'));
+    for (const file of srcFiles) {
+      const content = readFileSync(file, 'utf-8');
+      expect(content, `Riferimento non consentito a fixtures/private in ${file}`).not.toContain(
+        'fixtures/private',
+      );
+      expect(content, `Riferimento non consentito a Piano_alimentare_Demi in ${file}`).not.toContain(
+        'Piano_alimentare_Demi',
+      );
+      expect(content, `Possibile segreto server in ${file}`).not.toMatch(
+        /VITE_.*(SECRET|GEMINI_API_KEY|SERVICE_ROLE|VAPID_PRIVATE)/i,
+      );
+    }
+
+    const publicEntries = readdirSync(resolve(ROOT, 'public'));
+    expect(publicEntries.join(' ')).not.toMatch(/demi|xlsx|pdf/i);
+  });
+});
