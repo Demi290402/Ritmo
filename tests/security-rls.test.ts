@@ -70,6 +70,19 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(rpcFile.toLowerCase()).toContain('set search_path = public');
   });
 
+  it('Nessun trigger o policy SQL ha nomi vuoti o sintassi troncata', () => {
+    const combinedSql = readFileSync(
+      resolve(ROOT, 'supabase/apply_all_m1_in_sql_editor.sql'),
+      'utf-8',
+    );
+    expect(sql).not.toMatch(/drop trigger if exists\s+on\b/i);
+    expect(sql).not.toMatch(/create trigger\s*\r?\n/i);
+    expect(combinedSql).not.toMatch(/drop trigger if exists\s+on\b/i);
+    expect(combinedSql).not.toMatch(/create trigger\s*\r?\n/i);
+    expect(combinedSql).toContain('drop trigger if exists trg_profiles_touch on public.profiles;');
+    expect(combinedSql).toContain('drop trigger if exists trg_meal_logs_touch on public.meal_logs;');
+  });
+
   it('P06: nessuna secret key nel frontend o in .env.example e nessun riferimento a fixtures/private in src/ o public/', () => {
     const envExample = readFileSync(resolve(ROOT, '.env.example'), 'utf-8');
     const envActiveLines = envExample

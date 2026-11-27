@@ -1,6 +1,4 @@
--- =========================================================================
 -- FILE: supabase/migrations/202611270001_m1_core_schema.sql
--- =========================================================================
 
 -- Ritmo — Migrazione 0001 (M1): Schema core per utente, catalogo, piano, diario, acqua, documenti e idempotenza
 -- Compatibile con PostgreSQL 15+ / Supabase.
@@ -43,9 +41,9 @@ create table if not exists public.profiles (
   updated_at timestamptz not null default timezone('utc', now())
 );
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_profiles_touch on public.profiles;
+create trigger trg_profiles_touch
+before update on public.profiles
 for each row execute function public.ritmo_touch_updated_at();
 
 -- Auto-creazione profilo alla registrazione Auth (nessun default anagrafico/nutrizionale di Demi)
@@ -102,9 +100,9 @@ create table if not exists public.documents (
 
 create index if not exists idx_documents_user_hash on public.documents (user_id, sha256_hex);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_documents_touch on public.documents;
+create trigger trg_documents_touch
+before update on public.documents
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.nutrition_targets (
@@ -131,9 +129,9 @@ create table if not exists public.nutrition_targets (
 
 create index if not exists idx_nutrition_targets_user_valid on public.nutrition_targets (user_id, valid_from desc);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_nutrition_targets_touch on public.nutrition_targets;
+create trigger trg_nutrition_targets_touch
+before update on public.nutrition_targets
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.import_jobs (
@@ -156,9 +154,9 @@ create table if not exists public.import_jobs (
   foreign key (user_id, document_id) references public.documents(user_id, id) on delete cascade
 );
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_import_jobs_touch on public.import_jobs;
+create trigger trg_import_jobs_touch
+before update on public.import_jobs
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.import_sources (
@@ -215,9 +213,9 @@ create table if not exists public.foods (
 
 create index if not exists idx_foods_user_category on public.foods (user_id, category);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_foods_touch on public.foods;
+create trigger trg_foods_touch
+before update on public.foods
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.recipes (
@@ -249,9 +247,9 @@ create table if not exists public.recipes (
 
 create index if not exists idx_recipes_user_category on public.recipes (user_id, category);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_recipes_touch on public.recipes;
+create trigger trg_recipes_touch
+before update on public.recipes
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.recipe_ingredients (
@@ -273,9 +271,9 @@ create table if not exists public.recipe_ingredients (
 
 create index if not exists idx_recipe_ingredients_recipe on public.recipe_ingredients (user_id, recipe_id);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_recipe_ingredients_touch on public.recipe_ingredients;
+create trigger trg_recipe_ingredients_touch
+before update on public.recipe_ingredients
 for each row execute function public.ritmo_touch_updated_at();
 
 -- =============================================================================
@@ -299,9 +297,9 @@ create table if not exists public.meal_plans (
 
 create index if not exists idx_meal_plans_user_active on public.meal_plans (user_id, is_active, start_date desc);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_meal_plans_touch on public.meal_plans;
+create trigger trg_meal_plans_touch
+before update on public.meal_plans
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.planned_meals (
@@ -331,9 +329,9 @@ create table if not exists public.planned_meals (
 
 create index if not exists idx_planned_meals_user_date on public.planned_meals (user_id, plan_date);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_planned_meals_touch on public.planned_meals;
+create trigger trg_planned_meals_touch
+before update on public.planned_meals
 for each row execute function public.ritmo_touch_updated_at();
 
 -- =============================================================================
@@ -378,9 +376,9 @@ create unique index if not exists uq_meal_logs_single_planned_occurrence
 
 create index if not exists idx_meal_logs_user_date on public.meal_logs (user_id, log_date);
 
-drop trigger if exists  on ;
-create trigger 
-before update on 
+drop trigger if exists trg_meal_logs_touch on public.meal_logs;
+create trigger trg_meal_logs_touch
+before update on public.meal_logs
 for each row execute function public.ritmo_touch_updated_at();
 
 create table if not exists public.meal_log_items (
@@ -436,9 +434,7 @@ create table if not exists public.client_mutations (
 );
 
 
--- =========================================================================
 -- FILE: supabase/migrations/202611270002_m1_rls_and_storage.sql
--- =========================================================================
 
 -- Ritmo — Migrazione 0002 (M1): Row Level Security, Grant minimi e Storage privato
 -- Invariante: nessun accesso anonimo a tabelle private, nessuna scorciatoia `or auth.uid() is null`,
@@ -689,9 +685,7 @@ create policy "ritmo_media_owner_delete" on storage.objects
   );
 
 
--- =========================================================================
 -- FILE: supabase/migrations/202611270003_m1_rpc_transactions.sql
--- =========================================================================
 
 -- Ritmo — Migrazione 0003 (M1): Funzioni RPC transazionali e idempotenti (SECURITY INVOKER)
 -- Tutte le funzioni girano come SECURITY INVOKER: rispettano sempre RLS e usano (select auth.uid()) lato server.
