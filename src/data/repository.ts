@@ -6,10 +6,17 @@ import type {
   MealLogSourceKind,
   MealLogStatus,
   MealSlot,
+  MonthlyBudget,
   NutritionTarget,
+  PantryMovement,
+  PantryMovementReason,
   PlannedMeal,
   PrepState,
   Profile,
+  Purchase,
+  PurchaseItem,
+  PurchaseItemCategory,
+  PurchaseKind,
   Recipe,
   RecipeIngredient,
   Unit,
@@ -152,6 +159,53 @@ export interface SaveTargetInput {
   notes?: string | null;
 }
 
+// M2 Inputs
+export interface RecordPurchaseItemInput {
+  food_id: string | null;
+  food_name_snapshot: string;
+  item_category: PurchaseItemCategory;
+  substituted_food_id?: string | null;
+  quantity: number | null;
+  unit: Unit | null;
+  package_count?: number | null;
+  package_size?: number | null;
+  unit_price_eur?: number | null;
+  line_total_eur: number;
+  is_promo?: boolean;
+  linked_plan_week_start?: string | null;
+  notes?: string | null;
+  add_to_pantry?: boolean;
+}
+
+export interface RecordPurchaseInput {
+  purchase_date: string; // YYYY-MM-DD
+  store_id?: string | null;
+  store_name: string;
+  purchase_kind: PurchaseKind;
+  total_eur: number;
+  linked_purchase_id?: string | null;
+  source_document_id?: string | null;
+  notes?: string | null;
+  items: RecordPurchaseItemInput[];
+}
+
+export interface UpdatePurchaseInput {
+  purchase_date?: string;
+  store_name?: string;
+  purchase_kind?: PurchaseKind;
+  total_eur?: number;
+  notes?: string | null;
+  items?: RecordPurchaseItemInput[];
+}
+
+export interface SaveMonthlyBudgetInput {
+  month_key: string; // YYYY-MM
+  limit_eur: number;
+  warning_threshold_pct: number;
+  include_restaurant_in_total: boolean;
+  notes?: string | null;
+}
+
 export interface RitmoRepository {
   readonly mode: 'supabase' | 'local_sandbox';
 
@@ -255,6 +309,43 @@ export interface RitmoRepository {
     amountMl: number,
     reversesEventId?: string | null,
   ): Promise<{ event: WaterEvent; deduplicated: boolean }>;
+
+  // M2: Acquisti datati, dispensa, budget e sostituzioni
+  recordPurchase(
+    userId: string,
+    mutationId: string,
+    input: RecordPurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[]; deduplicated: boolean }>;
+
+  updatePurchase(
+    userId: string,
+    purchaseId: string,
+    input: UpdatePurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[] }>;
+
+  deletePurchase(userId: string, purchaseId: string): Promise<void>;
+
+  adjustPantryStock(
+    userId: string,
+    mutationId: string,
+    input: {
+      food_id: string;
+      movement_date: string;
+      delta_quantity: number;
+      unit: Unit;
+      reason: PantryMovementReason;
+      notes?: string | null;
+    },
+  ): Promise<{ movement: PantryMovement; deduplicated: boolean }>;
+
+  saveMonthlyBudget(userId: string, input: SaveMonthlyBudgetInput): Promise<MonthlyBudget>;
+
+  applySubstituteToFutureMeals(
+    userId: string,
+    fromDateIso: string,
+    originalFoodId: string,
+    substituteFoodId: string,
+  ): Promise<{ updatedMealsCount: number }>;
 }
 
 export function createEmptyUserDataset(userId: string, displayName = ''): UserDataset {
@@ -284,6 +375,11 @@ export function createEmptyUserDataset(userId: string, displayName = ''): UserDa
     waterEvents: [],
     documents: [],
     importJobs: [],
+    stores: [],
+    purchases: [],
+    purchaseItems: [],
+    pantryMovements: [],
+    monthlyBudgets: [],
     lastSyncedAt: now,
   };
 }

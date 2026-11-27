@@ -8,13 +8,16 @@ import {
   type ReactNode,
 } from 'react';
 import { DEFAULT_TIMEZONE, getTodayIsoDate } from '../domain/dates';
+import { computePantryBalances, pantryAvailableMap, type PantryFoodBalance } from '../domain/shopping';
 import type {
   Food,
   NutritionTarget,
+  PantryMovementReason,
   Profile,
   Recipe,
   RecipeIngredient,
   ThemePreference,
+  Unit,
   UserDataset,
 } from '../domain/types';
 import {
@@ -29,9 +32,12 @@ import type {
   ConfirmExcelImportOptions,
   ConfirmExcelImportResult,
   LogMealInput,
+  RecordPurchaseInput,
   RitmoRepository,
+  SaveMonthlyBudgetInput,
   SaveTargetInput,
   UpdateMealLogPatch,
+  UpdatePurchaseInput,
   UpsertFoodInput,
   UpsertRecipeInput,
 } from '../data/repository';
@@ -80,6 +86,8 @@ interface AppContextValue {
   foodsById: Map<string, Food>;
   recipesById: Map<string, Recipe>;
   ingredientsByRecipeId: Map<string, RecipeIngredient[]>;
+  pantryBalances: Map<string, PantryFoodBalance>;
+  pantryAvailableByFoodId: Map<string, number>;
   activeTarget: NutritionTarget | null;
   todayIso: string;
   timezone: string;
@@ -121,6 +129,24 @@ interface AppContextValue {
   updateMealLog: (mealLogId: string, patch: UpdateMealLogPatch) => Promise<void>;
   deleteMealLog: (mealLogId: string) => Promise<void>;
   addWater: (dateIso: string, amountMl: number, reversesEventId?: string | null) => Promise<void>;
+  // M2: Spesa, dispensa, budget e sostituzioni
+  recordPurchase: (input: RecordPurchaseInput, mutationId?: string) => Promise<{ deduplicated: boolean }>;
+  updatePurchase: (purchaseId: string, input: UpdatePurchaseInput) => Promise<void>;
+  deletePurchase: (purchaseId: string) => Promise<void>;
+  adjustPantryStock: (input: {
+    food_id: string;
+    movement_date: string;
+    delta_quantity: number;
+    unit: Unit;
+    reason: PantryMovementReason;
+    notes?: string | null;
+  }) => Promise<void>;
+  saveMonthlyBudget: (input: SaveMonthlyBudgetInput) => Promise<void>;
+  applySubstituteToFutureMeals: (
+    fromDateIso: string,
+    originalFoodId: string,
+    substituteFoodId: string,
+  ) => Promise<{ updatedMealsCount: number }>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -327,6 +353,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     return map;
   }, [dataset?.recipeIngredients]);
+
+  const pantryBalances = useMemo(
+    () => computePantryBalances(dataset?.pantryMovements ?? [], foodsById),
+    [dataset?.pantryMovements, foodsById],
+  );
+
+  const pantryAvailableByFoodId = useMemo(
+    () => pantryAvailableMap(pantryBalances),
+    [pantryBalances],
+  );
 
   const timezone = dataset?.profile.timezone || DEFAULT_TIMEZONE;
   const todayIso = useMemo(() => getTodayIsoDate(timezone), [timezone]);
@@ -607,6 +643,74 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  const recordPurchase = useCallback(
+    async (input: RecordPurchaseInput, mutationId?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.recordPurchase(u.id, mutationId ?? generateUuid(), input);
+      await refreshDataset();
+      return { deduplicated: res.deduplicated };
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updatePurchase = useCallback(
+    async (purchaseId: string, input: UpdatePurchaseInput) => {
+      const u = requireUser();
+      await activeRepo.updatePurchase(u.id, purchaseId, input);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deletePurchase = useCallback(
+    async (purchaseId: string) => {
+      const u = requireUser();
+      await activeRepo.deletePurchase(u.id, purchaseId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const adjustPantryStock = useCallback(
+    async (input: {
+      food_id: string;
+      movement_date: string;
+      delta_quantity: number;
+      unit: Unit;
+      reason: PantryMovementReason;
+      notes?: string | null;
+    }) => {
+      const u = requireUser();
+      await activeRepo.adjustPantryStock(u.id, generateUuid(), input);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const saveMonthlyBudget = useCallback(
+    async (input: SaveMonthlyBudgetInput) => {
+      const u = requireUser();
+      await activeRepo.saveMonthlyBudget(u.id, input);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const applySubstituteToFutureMeals = useCallback(
+    async (fromDateIso: string, originalFoodId: string, substituteFoodId: string) => {
+      const u = requireUser();
+      const res = await activeRepo.applySubstituteToFutureMeals(
+        u.id,
+        fromDateIso,
+        originalFoodId,
+        substituteFoodId,
+      );
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
   const value: AppContextValue = {
     user,
     authLoading,
@@ -618,6 +722,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     foodsById,
     recipesById,
     ingredientsByRecipeId,
+    pantryBalances,
+    pantryAvailableByFoodId,
     activeTarget,
     todayIso,
     timezone,
@@ -650,6 +756,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateMealLog,
     deleteMealLog,
     addWater,
+    recordPurchase,
+    updatePurchase,
+    deletePurchase,
+    adjustPantryStock,
+    saveMonthlyBudget,
+    applySubstituteToFutureMeals,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

@@ -32,6 +32,7 @@ import {
   computeRecipeTotals,
   emptyMacros,
 } from '../../domain/nutrition';
+import { computeActualSpending } from '../../domain/shopping';
 import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import { generateUuid } from '../../offline/idbStore';
 import type { PlannedMeal } from '../../domain/types';
@@ -123,7 +124,7 @@ export function TodayPage() {
   const greeting = getGreetingForTime(getCurrentTimeHHMM(timezone));
   const displayName = dataset?.profile.display_name?.trim();
 
-  // Riepilogo settimanale (Lun–Dom) con distinzione copertura giorni registrati
+  // Riepilogo settimanale (Lun–Dom) con distinzione copertura giorni registrati e spesa reale (D15)
   const weeklyStats = useMemo(() => {
     const dates = getWeekDates(weekMonday);
     const activeDates =
@@ -131,6 +132,7 @@ export function TodayPage() {
 
     let plannedAll = emptyMacros();
     let plannedScoped = emptyMacros();
+    let plannedOnlyLoggedDays = emptyMacros();
     let loggedSum = emptyMacros();
     let loggedDays = 0;
     let loggedMealsCount = 0;
@@ -161,10 +163,23 @@ export function TodayPage() {
       }
       if (sum.logged && activeDates.includes(d)) {
         loggedSum = addMacros(loggedSum, sum.logged);
+        if (sum.planned) {
+          plannedOnlyLoggedDays = addMacros(plannedOnlyLoggedDays, sum.planned);
+        }
         loggedDays += 1;
         loggedMealsCount += sum.consumedCount;
       }
     }
+
+    const scopeEnd =
+      weeklyScope === 'to_today' && dates[6] > todayIso ? todayIso : dates[6];
+    const weeklyPurchases = computeActualSpending({
+      purchases: dataset?.purchases ?? [],
+      purchaseItems: dataset?.purchaseItems ?? [],
+      startDate: dates[0],
+      endDate: scopeEnd >= dates[0] ? scopeEnd : dates[6],
+      includeRestaurant: false,
+    });
 
     return {
       dates,
@@ -174,7 +189,9 @@ export function TodayPage() {
       loggedMealsCount,
       plannedAll,
       plannedScoped,
+      plannedOnlyLoggedDays,
       loggedSum,
+      weeklyPurchases,
     };
   }, [weekMonday, weeklyScope, todayIso, dataset, activePlan, recipesById, ingredientsByRecipeId, foodsById]);
 
@@ -401,18 +418,32 @@ export function TodayPage() {
             </div>
             <div className="kpi-box">
               <span className="kpi-label">Acquisti reali / Peso</span>
-              <span className="kpi-value" style={{ fontSize: '0.96rem' }}>
-                0,00 € · —
+              <span className="kpi-value" style={{ fontSize: '0.98rem' }}>
+                {formatEuro(weeklyStats.weeklyPurchases.groceryNetEur)} · —
               </span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Acquisti in M2 · Peso in M3
+                {weeklyStats.weeklyPurchases.purchaseCount} acquisti
+                {weeklyStats.weeklyPurchases.restaurantEur > 0
+                  ? ` (+ ${formatEuro(weeklyStats.weeklyPurchases.restaurantEur)} ristor.)`
+                  : ''}{' '}
+                · Peso in M3
               </span>
             </div>
           </div>
 
-          {weeklyStats.loggedDays < weeklyStats.scopedDaysCount && (
+          {weeklyStats.loggedDays > 0 && weeklyStats.loggedDays < weeklyStats.scopedDaysCount && (
+            <div className="callout tnum">
+              <strong>Confronto equo sui soli {weeklyStats.loggedDays} giorni registrati:</strong>{' '}
+              {formatKcal(weeklyStats.loggedSum.kcal)} reali contro{' '}
+              {formatKcal(weeklyStats.plannedOnlyLoggedDays.kcal)} previsti in quegli stessi giorni. I restanti{' '}
+              {weeklyStats.scopedDaysCount - weeklyStats.loggedDays} giorni non registrati non vengono conteggiati come
+              zero calorie.
+            </div>
+          )}
+
+          {weeklyStats.loggedDays === 0 && (
             <p className="muted">
-              Settimana parzialmente registrata: i giorni senza registrazioni non vengono conteggiati come zero calorie.
+              Nessun giorno registrato in questo intervallo: i giorni senza registrazioni non equivalgono a zero calorie.
             </p>
           )}
         </section>

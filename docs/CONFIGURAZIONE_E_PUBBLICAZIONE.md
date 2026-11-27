@@ -28,10 +28,12 @@ Apri `http://127.0.0.1:5173`.
 
    > Non inserire mai la `secret key`, la password del database, `GEMINI_API_KEY` o `VAPID_PRIVATE_KEY` nel frontend o in variabili `VITE_*`.
 
-3. Applica in ordine le migrazioni SQL presenti in `supabase/migrations/` tramite Supabase CLI (`supabase db push`) oppure copiandole nel **SQL Editor** del dashboard Supabase:
-   1. `supabase/migrations/202611270001_m1_core_schema.sql`
-   2. `supabase/migrations/202611270002_m1_rls_and_storage.sql`
-   3. `supabase/migrations/202611270003_m1_rpc_transactions.sql`
+3. Applica in ordine le migrazioni SQL presenti in `supabase/migrations/` tramite Supabase CLI (`supabase db push`) oppure copiandole nel **SQL Editor** del dashboard Supabase (sono disponibili anche i file cumulativi per milestone `supabase/apply_all_m1_in_sql_editor.sql` e `supabase/apply_m2_in_sql_editor.sql`):
+   1. `supabase/migrations/202611270001_m1_core_schema.sql` (M1: tabelle core)
+   2. `supabase/migrations/202611270002_m1_rls_and_storage.sql` (M1: RLS e bucket privati)
+   3. `supabase/migrations/202611270003_m1_rpc_transactions.sql` (M1: RPC transazionali idempotenti)
+   4. `supabase/migrations/202611270004_m2_shopping_pantry_budget.sql` (M2: negozi, acquisti datati, dispensa, budget mensile)
+   5. `supabase/migrations/202611270005_m2_rls_and_rpc.sql` (M2: RLS owner-only e RPC `ritmo_record_purchase`, `ritmo_delete_purchase`, `ritmo_adjust_pantry`)
 
    > Non disattivare RLS su nessuna tabella né rendere pubblici i bucket `ritmo-documents` e `ritmo-media`.
 

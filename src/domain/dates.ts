@@ -187,3 +187,34 @@ export function getGreetingForTime(hhmm: string): string {
   if (hour < 18) return 'Buon pomeriggio';
   return 'Buonasera';
 }
+
+/** Estrae YYYY-MM in modo puramente lessicale da YYYY-MM-DD (zero slittamenti di fuso). */
+export function getMonthKey(isoDate: string): string {
+  return isoDate.slice(0, 7);
+}
+
+/** Sposta un monthKey YYYY-MM di deltaMonths gestendo correttamente il passaggio d'anno (D13). */
+export function shiftMonthKey(monthKey: string, deltaMonths: number): string {
+  const [yStr, mStr] = monthKey.split('-');
+  const total = Number(yStr) * 12 + (Number(mStr) - 1) + deltaMonths;
+  const nextYear = Math.floor(total / 12);
+  const nextMonth0 = ((total % 12) + 12) % 12;
+  return `${nextYear}-${String(nextMonth0 + 1).padStart(2, '0')}`;
+}
+
+export function formatMonthKeyShort(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  const d = new Date(Date.UTC(y, (m || 1) - 1, 15, 12, 0, 0));
+  const txt = new Intl.DateTimeFormat('it-IT', {
+    timeZone: 'UTC',
+    month: 'short',
+    year: '2-digit',
+  }).format(d);
+  return txt.charAt(0).toUpperCase() + txt.slice(1);
+}
+
+export function formatMonthKeyLong(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  return formatMonthTitle(y, (m || 1) - 1);
+}
+

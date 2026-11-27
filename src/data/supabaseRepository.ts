@@ -6,11 +6,18 @@ import type {
   ImportJobRecord,
   MealLog,
   MealPlan,
+  MonthlyBudget,
   NutritionTarget,
+  PantryMovement,
+  PantryMovementReason,
   PlannedMeal,
   Profile,
+  Purchase,
+  PurchaseItem,
   Recipe,
   RecipeIngredient,
+  Store,
+  Unit,
   UserDataset,
   WaterEvent,
 } from '../domain/types';
@@ -21,9 +28,12 @@ import {
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
   type LogMealInput,
+  type RecordPurchaseInput,
   type RitmoRepository,
+  type SaveMonthlyBudgetInput,
   type SaveTargetInput,
   type UpdateMealLogPatch,
+  type UpdatePurchaseInput,
   type UpsertFoodInput,
   type UpsertRecipeInput,
 } from './repository';
@@ -114,6 +124,33 @@ export class SupabaseRepository implements RitmoRepository {
           .order('created_at', { ascending: false }),
       ]);
 
+      // Query M2 tolleranti nel caso in cui le migrazioni 0004/0005 non siano ancora state applicate sul DB remoto
+      const [storesRes, purchasesRes, purchaseItemsRes, pantryRes, budgetsRes] = await Promise.all([
+        this.client.from('stores').select('*').eq('user_id', userId).order('name'),
+        this.client
+          .from('purchases')
+          .select('*')
+          .eq('user_id', userId)
+          .order('purchase_date', { ascending: false })
+          .order('created_at', { ascending: false }),
+        this.client
+          .from('purchase_items')
+          .select('*')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: true }),
+        this.client
+          .from('pantry_movements')
+          .select('*')
+          .eq('user_id', userId)
+          .order('movement_date', { ascending: true })
+          .order('created_at', { ascending: true }),
+        this.client
+          .from('monthly_budgets')
+          .select('*')
+          .eq('user_id', userId)
+          .order('month_key', { ascending: false }),
+      ]);
+
       const firstError = [
         profileRes.error,
         targetsRes.error,
@@ -130,6 +167,21 @@ export class SupabaseRepository implements RitmoRepository {
 
       if (firstError) {
         throw firstError;
+      }
+
+      const m2Missing = (err: { code?: string } | null) =>
+        Boolean(err && (err.code === 'PGRST205' || err.code === '42P01'));
+
+      for (const m2Err of [
+        storesRes.error,
+        purchasesRes.error,
+        purchaseItemsRes.error,
+        pantryRes.error,
+        budgetsRes.error,
+      ]) {
+        if (m2Err && !m2Missing(m2Err)) {
+          throw m2Err;
+        }
       }
 
       let profile: Profile;
@@ -203,6 +255,29 @@ export class SupabaseRepository implements RitmoRepository {
         waterEvents: (waterRes.data ?? []) as WaterEvent[],
         documents: (docsRes.data ?? []) as DocumentRecord[],
         importJobs: (jobsRes.data ?? []) as ImportJobRecord[],
+        stores: (storesRes.data ?? []) as Store[],
+        purchases: ((purchasesRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as Purchase),
+          total_eur: toNum(r.total_eur),
+        })),
+        purchaseItems: ((purchaseItemsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as PurchaseItem),
+          quantity: toNumOrNull(r.quantity),
+          package_count: toNumOrNull(r.package_count),
+          package_size: toNumOrNull(r.package_size),
+          unit_price_eur: toNumOrNull(r.unit_price_eur),
+          line_total_eur: toNum(r.line_total_eur),
+        })),
+        pantryMovements: ((pantryRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as PantryMovement),
+          delta_quantity: toNum(r.delta_quantity),
+          unit_cost_eur: toNumOrNull(r.unit_cost_eur),
+        })),
+        monthlyBudgets: ((budgetsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as MonthlyBudget),
+          limit_eur: toNum(r.limit_eur),
+          warning_threshold_pct: toNum(r.warning_threshold_pct || 80),
+        })),
         lastSyncedAt: new Date().toISOString(),
       };
 
@@ -680,5 +755,306 @@ export class SupabaseRepository implements RitmoRepository {
       event: row as WaterEvent,
       deduplicated: Boolean(rpcRes.deduplicated),
     };
+  }
+
+  // ===========================================================================
+  // M2: ACQUISTI DATATI, DISPENSA, NEGOZI, BUDGET E SOSTITUZIONI
+  // ===========================================================================
+
+  async recordPurchase(
+    userId: string,
+    mutationId: string,
+    input: RecordPurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[]; deduplicated: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_record_purchase', {
+      p_mutation_id: mutationId,
+      p_payload: input,
+    });
+    if (error) throw error;
+    const rpcRes = data as { purchase_id: string; deduplicated: boolean };
+
+    const [pRes, itemsRes] = await Promise.all([
+      this.client
+        .from('purchases')
+        .select('*')
+        .eq('id', rpcRes.purchase_id)
+        .eq('user_id', userId)
+        .single(),
+      this.client
+        .from('purchase_items')
+        .select('*')
+        .eq('purchase_id', rpcRes.purchase_id)
+        .eq('user_id', userId),
+    ]);
+    if (pRes.error) throw pRes.error;
+    if (itemsRes.error) throw itemsRes.error;
+
+    return {
+      purchase: { ...(pRes.data as Purchase), total_eur: toNum(pRes.data.total_eur) },
+      items: (itemsRes.data ?? []) as PurchaseItem[],
+      deduplicated: Boolean(rpcRes.deduplicated),
+    };
+  }
+
+  async updatePurchase(
+    userId: string,
+    purchaseId: string,
+    input: UpdatePurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[] }> {
+    const patch: Record<string, unknown> = {};
+    if (input.purchase_date !== undefined) patch.purchase_date = input.purchase_date;
+    if (input.store_name !== undefined) {
+      const clean = input.store_name.trim();
+      patch.store_name_snapshot = clean;
+      if (clean) {
+        const norm = clean.toLowerCase().replace(/\s+/g, ' ');
+        const { data: st } = await this.client
+          .from('stores')
+          .upsert({ user_id: userId, name: clean, normalized_name: norm }, { onConflict: 'user_id,normalized_name' })
+          .select('id')
+          .single();
+        if (st?.id) patch.store_id = st.id;
+      } else {
+        patch.store_id = null;
+      }
+    }
+    if (input.purchase_kind !== undefined) patch.purchase_kind = input.purchase_kind;
+    if (input.total_eur !== undefined) patch.total_eur = input.total_eur;
+    if (input.notes !== undefined) patch.notes = input.notes;
+
+    const { data: updated, error } = await this.client
+      .from('purchases')
+      .update(patch)
+      .eq('id', purchaseId)
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+
+    if (input.items) {
+      // Storna movimenti dispensa precedenti per questo acquisto prima di sostituire le righe
+      const { data: oldItems } = await this.client
+        .from('purchase_items')
+        .select('id')
+        .eq('purchase_id', purchaseId)
+        .eq('user_id', userId);
+      const oldIds = (oldItems ?? []).map((i) => i.id as string);
+      if (oldIds.length > 0) {
+        const { data: oldMovs } = await this.client
+          .from('pantry_movements')
+          .select('*')
+          .eq('user_id', userId)
+          .in('purchase_item_id', oldIds)
+          .eq('reason', 'purchase');
+        if (oldMovs && oldMovs.length > 0) {
+          await this.client.from('pantry_movements').insert(
+            oldMovs.map((m) => ({
+              user_id: userId,
+              food_id: m.food_id,
+              movement_date: updated.purchase_date,
+              delta_quantity: -toNum(m.delta_quantity),
+              unit: m.unit,
+              reason: 'purchase_reversal',
+              unit_cost_eur: toNumOrNull(m.unit_cost_eur),
+              notes: 'Rettifica dispensa per modifica acquisto',
+            })),
+          );
+        }
+      }
+
+      await this.client
+        .from('purchase_items')
+        .delete()
+        .eq('purchase_id', purchaseId)
+        .eq('user_id', userId);
+
+      const { data: insertedItems, error: insErr } = await this.client
+        .from('purchase_items')
+        .insert(
+          input.items.map((it) => ({
+            user_id: userId,
+            purchase_id: purchaseId,
+            food_id: it.food_id,
+            food_name_snapshot: it.food_name_snapshot,
+            item_category: it.item_category,
+            substituted_food_id: it.substituted_food_id ?? null,
+            quantity: it.quantity,
+            unit: it.unit,
+            package_count: it.package_count ?? null,
+            package_size: it.package_size ?? null,
+            unit_price_eur: it.unit_price_eur ?? null,
+            line_total_eur: it.line_total_eur,
+            is_promo: Boolean(it.is_promo),
+            linked_plan_week_start: it.linked_plan_week_start ?? null,
+            notes: it.notes ?? null,
+          })),
+        )
+        .select('*');
+      if (insErr) throw insErr;
+
+      const pantryRows = (insertedItems ?? [])
+        .map((saved, idx) => {
+          const orig = input.items![idx];
+          if (
+            updated.purchase_kind !== 'grocery' ||
+            orig.add_to_pantry === false ||
+            !saved.food_id ||
+            !saved.quantity ||
+            toNum(saved.quantity) <= 0 ||
+            !saved.unit
+          ) {
+            return null;
+          }
+          const qty = toNum(saved.quantity);
+          const lt = toNum(saved.line_total_eur);
+          return {
+            user_id: userId,
+            food_id: saved.food_id,
+            movement_date: updated.purchase_date,
+            delta_quantity: qty,
+            unit: saved.unit,
+            reason: 'purchase',
+            unit_cost_eur: lt >= 0 ? lt / qty : null,
+            purchase_item_id: saved.id,
+            notes: `Acquisto modificato (${updated.store_name_snapshot || 'spesa'})`,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      if (pantryRows.length > 0) {
+        await this.client.from('pantry_movements').insert(pantryRows);
+      }
+
+      return {
+        purchase: { ...(updated as Purchase), total_eur: toNum(updated.total_eur) },
+        items: (insertedItems ?? []) as PurchaseItem[],
+      };
+    }
+
+    const { data: currentItems } = await this.client
+      .from('purchase_items')
+      .select('*')
+      .eq('purchase_id', purchaseId)
+      .eq('user_id', userId);
+    return {
+      purchase: { ...(updated as Purchase), total_eur: toNum(updated.total_eur) },
+      items: (currentItems ?? []) as PurchaseItem[],
+    };
+  }
+
+  async deletePurchase(_userId: string, purchaseId: string): Promise<void> {
+    const { error } = await this.client.rpc('ritmo_delete_purchase', {
+      p_purchase_id: purchaseId,
+    });
+    if (error) throw error;
+  }
+
+  async adjustPantryStock(
+    userId: string,
+    mutationId: string,
+    input: {
+      food_id: string;
+      movement_date: string;
+      delta_quantity: number;
+      unit: Unit;
+      reason: PantryMovementReason;
+      notes?: string | null;
+    },
+  ): Promise<{ movement: PantryMovement; deduplicated: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_adjust_pantry', {
+      p_mutation_id: mutationId,
+      p_food_id: input.food_id,
+      p_movement_date: input.movement_date,
+      p_delta_quantity: input.delta_quantity,
+      p_unit: input.unit,
+      p_reason: input.reason,
+      p_notes: input.notes ?? null,
+    });
+    if (error) throw error;
+    const rpcRes = data as { pantry_movement_id: string; deduplicated: boolean };
+    const { data: row, error: fetchErr } = await this.client
+      .from('pantry_movements')
+      .select('*')
+      .eq('id', rpcRes.pantry_movement_id)
+      .eq('user_id', userId)
+      .single();
+    if (fetchErr) throw fetchErr;
+    return {
+      movement: { ...(row as PantryMovement), delta_quantity: toNum(row.delta_quantity) },
+      deduplicated: Boolean(rpcRes.deduplicated),
+    };
+  }
+
+  async saveMonthlyBudget(userId: string, input: SaveMonthlyBudgetInput): Promise<MonthlyBudget> {
+    const { data, error } = await this.client
+      .from('monthly_budgets')
+      .upsert(
+        {
+          user_id: userId,
+          month_key: input.month_key,
+          limit_eur: input.limit_eur,
+          warning_threshold_pct: input.warning_threshold_pct,
+          include_restaurant_in_total: input.include_restaurant_in_total,
+          notes: input.notes ?? null,
+        },
+        { onConflict: 'user_id,month_key' },
+      )
+      .select('*')
+      .single();
+    if (error) throw error;
+    return {
+      ...(data as MonthlyBudget),
+      limit_eur: toNum(data.limit_eur),
+      warning_threshold_pct: toNum(data.warning_threshold_pct || 80),
+    };
+  }
+
+  async applySubstituteToFutureMeals(
+    userId: string,
+    fromDateIso: string,
+    originalFoodId: string,
+    substituteFoodId: string,
+  ): Promise<{ updatedMealsCount: number }> {
+    const [subFoodRes, plannedRes, ingRes] = await Promise.all([
+      this.client.from('foods').select('*').eq('id', substituteFoodId).eq('user_id', userId).single(),
+      this.client
+        .from('planned_meals')
+        .select('*')
+        .eq('user_id', userId)
+        .gte('plan_date', fromDateIso),
+      this.client.from('recipe_ingredients').select('*').eq('user_id', userId),
+    ]);
+    if (subFoodRes.error || !subFoodRes.data) {
+      throw new Error('Alimento sostituto non trovato.');
+    }
+    const subUnit = subFoodRes.data.unit as Unit;
+    const allIngs = (ingRes.data ?? []) as RecipeIngredient[];
+    let updatedCount = 0;
+
+    for (const pm of (plannedRes.data ?? []) as PlannedMeal[]) {
+      const baseIngs = pm.custom_ingredients_json
+        ? pm.custom_ingredients_json
+        : pm.recipe_id
+          ? allIngs
+              .filter((ri) => ri.recipe_id === pm.recipe_id)
+              .map((ri) => ({ food_id: ri.food_id, quantity: toNum(ri.quantity), unit: ri.unit }))
+          : [];
+      if (!baseIngs.some((i) => i.food_id === originalFoodId)) continue;
+
+      const replaced = baseIngs.map((i) =>
+        i.food_id === originalFoodId
+          ? { food_id: substituteFoodId, quantity: i.quantity, unit: subUnit }
+          : i,
+      );
+      const { error: uErr } = await this.client
+        .from('planned_meals')
+        .update({ custom_ingredients_json: replaced })
+        .eq('id', pm.id)
+        .eq('user_id', userId);
+      if (uErr) throw uErr;
+      updatedCount += 1;
+    }
+
+    return { updatedMealsCount: updatedCount };
   }
 }

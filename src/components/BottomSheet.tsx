@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
 interface BottomSheetProps {
@@ -26,7 +27,7 @@ export function BottomSheet({ open, onClose, title, subtitle, children }: Bottom
 
   if (!open) return null;
 
-  return (
+  const content = (
     <div
       className="sheet-backdrop"
       role="dialog"
@@ -61,4 +62,6 @@ export function BottomSheet({ open, onClose, title, subtitle, children }: Bottom
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

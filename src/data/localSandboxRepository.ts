@@ -6,11 +6,18 @@ import type {
   MealLog,
   MealLogItem,
   MealPlan,
+  MonthlyBudget,
   NutritionTarget,
+  PantryMovement,
+  PantryMovementReason,
   PlannedMeal,
   Profile,
+  Purchase,
+  PurchaseItem,
   Recipe,
   RecipeIngredient,
+  Store,
+  Unit,
   UserDataset,
   WaterEvent,
 } from '../domain/types';
@@ -27,9 +34,12 @@ import {
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
   type LogMealInput,
+  type RecordPurchaseInput,
   type RitmoRepository,
+  type SaveMonthlyBudgetInput,
   type SaveTargetInput,
   type UpdateMealLogPatch,
+  type UpdatePurchaseInput,
   type UpsertFoodInput,
   type UpsertRecipeInput,
 } from './repository';
@@ -48,7 +58,15 @@ export class LocalSandboxRepository implements RitmoRepository {
       if (existing.profile.id !== userId) {
         throw new Error('Violazione isolamento utente locale.');
       }
-      return existing;
+      // Compatibilità retroattiva con cache IndexedDB create in M1
+      return {
+        ...existing,
+        stores: existing.stores ?? [],
+        purchases: existing.purchases ?? [],
+        purchaseItems: existing.purchaseItems ?? [],
+        pantryMovements: existing.pantryMovements ?? [],
+        monthlyBudgets: existing.monthlyBudgets ?? [],
+      };
     }
     const fresh = createEmptyUserDataset(userId, fallbackDisplayName);
     await writeCachedDataset(userId, fresh);
@@ -864,5 +882,441 @@ export class LocalSandboxRepository implements RitmoRepository {
     await this.save(userId, { ...ds, waterEvents: [...ds.waterEvents, event] });
     await recordAppliedMutation(userId, mutationId, 'record_water', { event });
     return { event, deduplicated: false };
+  }
+
+  // ===========================================================================
+  // M2: ACQUISTI DATATI, DISPENSA, NEGOZI, BUDGET E SOSTITUZIONI
+  // ===========================================================================
+
+  async recordPurchase(
+    userId: string,
+    mutationId: string,
+    input: RecordPurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[]; deduplicated: boolean }> {
+    const previous = await readAppliedMutation<{ purchase: Purchase; items: PurchaseItem[] }>(
+      userId,
+      mutationId,
+    );
+    if (previous) {
+      return { ...previous, deduplicated: true };
+    }
+
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    let stores = [...ds.stores];
+    const cleanStoreName = input.store_name.trim();
+    const normStore = cleanStoreName.toLowerCase().replace(/\s+/g, ' ');
+    let storeId = input.store_id ?? null;
+
+    if (!storeId && normStore.length > 0) {
+      const existingStore = stores.find((s) => s.normalized_name === normStore);
+      if (existingStore) {
+        storeId = existingStore.id;
+      } else {
+        const createdStore: Store = {
+          id: generateUuid(),
+          user_id: userId,
+          name: cleanStoreName,
+          normalized_name: normStore,
+          city: null,
+          notes: null,
+          revision: 1,
+          created_at: now,
+          updated_at: now,
+        };
+        stores = [...stores, createdStore];
+        storeId = createdStore.id;
+      }
+    }
+
+    const purchaseId = generateUuid();
+    const purchase: Purchase = {
+      id: purchaseId,
+      user_id: userId,
+      purchase_date: input.purchase_date,
+      store_id: storeId,
+      store_name_snapshot: cleanStoreName,
+      purchase_kind: input.purchase_kind,
+      total_eur: input.total_eur,
+      linked_purchase_id: input.linked_purchase_id ?? null,
+      source_document_id: input.source_document_id ?? null,
+      notes: input.notes ?? null,
+      client_mutation_id: mutationId,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const newItems: PurchaseItem[] = [];
+    const newMovements: PantryMovement[] = [];
+
+    for (const itemIn of input.items) {
+      const itemId = generateUuid();
+      const item: PurchaseItem = {
+        id: itemId,
+        user_id: userId,
+        purchase_id: purchaseId,
+        food_id: itemIn.food_id,
+        food_name_snapshot: itemIn.food_name_snapshot,
+        item_category: itemIn.item_category,
+        substituted_food_id: itemIn.substituted_food_id ?? null,
+        quantity: itemIn.quantity,
+        unit: itemIn.unit,
+        package_count: itemIn.package_count ?? null,
+        package_size: itemIn.package_size ?? null,
+        unit_price_eur: itemIn.unit_price_eur ?? null,
+        line_total_eur: itemIn.line_total_eur,
+        is_promo: Boolean(itemIn.is_promo),
+        linked_plan_week_start: itemIn.linked_plan_week_start ?? null,
+        notes: itemIn.notes ?? null,
+        revision: 1,
+        created_at: now,
+        updated_at: now,
+      };
+      newItems.push(item);
+
+      const shouldAddToPantry = itemIn.add_to_pantry !== false;
+      if (
+        input.purchase_kind === 'grocery' &&
+        shouldAddToPantry &&
+        item.food_id &&
+        item.quantity !== null &&
+        item.quantity > 0 &&
+        item.unit
+      ) {
+        newMovements.push({
+          id: generateUuid(),
+          user_id: userId,
+          food_id: item.food_id,
+          movement_date: input.purchase_date,
+          delta_quantity: item.quantity,
+          unit: item.unit,
+          reason: 'purchase',
+          unit_cost_eur: item.line_total_eur >= 0 ? item.line_total_eur / item.quantity : null,
+          purchase_item_id: itemId,
+          notes: `Acquisto ${cleanStoreName || 'spesa'}`,
+          client_mutation_id: null,
+          created_at: now,
+        });
+      }
+    }
+
+    await this.save(userId, {
+      ...ds,
+      stores,
+      purchases: [purchase, ...ds.purchases],
+      purchaseItems: [...ds.purchaseItems, ...newItems],
+      pantryMovements: [...ds.pantryMovements, ...newMovements],
+    });
+
+    await recordAppliedMutation(userId, mutationId, 'record_purchase', {
+      purchase,
+      items: newItems,
+    });
+    return { purchase, items: newItems, deduplicated: false };
+  }
+
+  async updatePurchase(
+    userId: string,
+    purchaseId: string,
+    input: UpdatePurchaseInput,
+  ): Promise<{ purchase: Purchase; items: PurchaseItem[] }> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.purchases.find((p) => p.id === purchaseId && p.user_id === userId);
+    if (!existing) throw new Error('Acquisto non trovato.');
+    const now = new Date().toISOString();
+
+    let stores = [...ds.stores];
+    let storeId = existing.store_id;
+    let storeName = existing.store_name_snapshot;
+    if (input.store_name !== undefined) {
+      storeName = input.store_name.trim();
+      const norm = storeName.toLowerCase().replace(/\s+/g, ' ');
+      if (norm) {
+        const found = stores.find((s) => s.normalized_name === norm);
+        if (found) {
+          storeId = found.id;
+        } else {
+          const created: Store = {
+            id: generateUuid(),
+            user_id: userId,
+            name: storeName,
+            normalized_name: norm,
+            city: null,
+            notes: null,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+          };
+          stores = [...stores, created];
+          storeId = created.id;
+        }
+      } else {
+        storeId = null;
+      }
+    }
+
+    const updatedPurchase: Purchase = {
+      ...existing,
+      purchase_date: input.purchase_date ?? existing.purchase_date,
+      store_id: storeId,
+      store_name_snapshot: storeName,
+      purchase_kind: input.purchase_kind ?? existing.purchase_kind,
+      total_eur: input.total_eur ?? existing.total_eur,
+      notes: input.notes !== undefined ? input.notes : existing.notes,
+      revision: existing.revision + 1,
+      updated_at: now,
+    };
+
+    let purchaseItems = [...ds.purchaseItems];
+    let pantryMovements = [...ds.pantryMovements];
+    let finalItems = purchaseItems.filter((i) => i.purchase_id === purchaseId);
+
+    if (input.items) {
+      // Storna i vecchi movimenti dispensa di questo acquisto (senza toccare altri acquisti storici! D16)
+      const oldItemIds = new Set(finalItems.map((i) => i.id));
+      for (const m of ds.pantryMovements) {
+        if (m.purchase_item_id && oldItemIds.has(m.purchase_item_id) && m.reason === 'purchase') {
+          pantryMovements.push({
+            id: generateUuid(),
+            user_id: userId,
+            food_id: m.food_id,
+            movement_date: updatedPurchase.purchase_date,
+            delta_quantity: -m.delta_quantity,
+            unit: m.unit,
+            reason: 'purchase_reversal',
+            unit_cost_eur: m.unit_cost_eur,
+            purchase_item_id: null,
+            notes: 'Rettifica dispensa per modifica acquisto',
+            client_mutation_id: null,
+            created_at: now,
+          });
+        }
+      }
+
+      purchaseItems = purchaseItems.filter((i) => i.purchase_id !== purchaseId);
+      finalItems = input.items.map((itemIn) => {
+        const itemId = generateUuid();
+        if (
+          updatedPurchase.purchase_kind === 'grocery' &&
+          itemIn.add_to_pantry !== false &&
+          itemIn.food_id &&
+          itemIn.quantity !== null &&
+          itemIn.quantity > 0 &&
+          itemIn.unit
+        ) {
+          pantryMovements.push({
+            id: generateUuid(),
+            user_id: userId,
+            food_id: itemIn.food_id,
+            movement_date: updatedPurchase.purchase_date,
+            delta_quantity: itemIn.quantity,
+            unit: itemIn.unit,
+            reason: 'purchase',
+            unit_cost_eur:
+              itemIn.line_total_eur >= 0 ? itemIn.line_total_eur / itemIn.quantity : null,
+            purchase_item_id: itemId,
+            notes: `Acquisto modificato (${storeName || 'spesa'})`,
+            client_mutation_id: null,
+            created_at: now,
+          });
+        }
+        return {
+          id: itemId,
+          user_id: userId,
+          purchase_id: purchaseId,
+          food_id: itemIn.food_id,
+          food_name_snapshot: itemIn.food_name_snapshot,
+          item_category: itemIn.item_category,
+          substituted_food_id: itemIn.substituted_food_id ?? null,
+          quantity: itemIn.quantity,
+          unit: itemIn.unit,
+          package_count: itemIn.package_count ?? null,
+          package_size: itemIn.package_size ?? null,
+          unit_price_eur: itemIn.unit_price_eur ?? null,
+          line_total_eur: itemIn.line_total_eur,
+          is_promo: Boolean(itemIn.is_promo),
+          linked_plan_week_start: itemIn.linked_plan_week_start ?? null,
+          notes: itemIn.notes ?? null,
+          revision: 1,
+          created_at: now,
+          updated_at: now,
+        };
+      });
+      purchaseItems = [...purchaseItems, ...finalItems];
+    }
+
+    await this.save(userId, {
+      ...ds,
+      stores,
+      purchases: ds.purchases.map((p) => (p.id === purchaseId ? updatedPurchase : p)),
+      purchaseItems,
+      pantryMovements,
+    });
+
+    return { purchase: updatedPurchase, items: finalItems };
+  }
+
+  async deletePurchase(userId: string, purchaseId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const removedItemIds = new Set(
+      ds.purchaseItems.filter((i) => i.purchase_id === purchaseId).map((i) => i.id),
+    );
+
+    const reversals: PantryMovement[] = [];
+    for (const m of ds.pantryMovements) {
+      if (m.purchase_item_id && removedItemIds.has(m.purchase_item_id) && m.reason === 'purchase') {
+        reversals.push({
+          id: generateUuid(),
+          user_id: userId,
+          food_id: m.food_id,
+          movement_date: now.slice(0, 10),
+          delta_quantity: -m.delta_quantity,
+          unit: m.unit,
+          reason: 'purchase_reversal',
+          unit_cost_eur: m.unit_cost_eur,
+          purchase_item_id: null,
+          notes: 'Storno dispensa per eliminazione acquisto',
+          client_mutation_id: null,
+          created_at: now,
+        });
+      }
+    }
+
+    await this.save(userId, {
+      ...ds,
+      purchases: ds.purchases.filter((p) => p.id !== purchaseId),
+      purchaseItems: ds.purchaseItems.filter((i) => i.purchase_id !== purchaseId),
+      pantryMovements: [...ds.pantryMovements, ...reversals],
+    });
+  }
+
+  async adjustPantryStock(
+    userId: string,
+    mutationId: string,
+    input: {
+      food_id: string;
+      movement_date: string;
+      delta_quantity: number;
+      unit: Unit;
+      reason: PantryMovementReason;
+      notes?: string | null;
+    },
+  ): Promise<{ movement: PantryMovement; deduplicated: boolean }> {
+    const previous = await readAppliedMutation<{ movement: PantryMovement }>(userId, mutationId);
+    if (previous) {
+      return { movement: previous.movement, deduplicated: true };
+    }
+    if (input.delta_quantity === 0) {
+      throw new Error('La variazione dispensa non può essere zero.');
+    }
+    const ds = await this.ensureDataset(userId);
+    const movement: PantryMovement = {
+      id: generateUuid(),
+      user_id: userId,
+      food_id: input.food_id,
+      movement_date: input.movement_date,
+      delta_quantity: input.delta_quantity,
+      unit: input.unit,
+      reason: input.reason,
+      unit_cost_eur: null,
+      purchase_item_id: null,
+      notes: input.notes ?? null,
+      client_mutation_id: mutationId,
+      created_at: new Date().toISOString(),
+    };
+    await this.save(userId, {
+      ...ds,
+      pantryMovements: [...ds.pantryMovements, movement],
+    });
+    await recordAppliedMutation(userId, mutationId, 'adjust_pantry', { movement });
+    return { movement, deduplicated: false };
+  }
+
+  async saveMonthlyBudget(userId: string, input: SaveMonthlyBudgetInput): Promise<MonthlyBudget> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const existing = ds.monthlyBudgets.find((b) => b.month_key === input.month_key);
+
+    if (existing) {
+      const updated: MonthlyBudget = {
+        ...existing,
+        limit_eur: input.limit_eur,
+        warning_threshold_pct: input.warning_threshold_pct,
+        include_restaurant_in_total: input.include_restaurant_in_total,
+        notes: input.notes ?? null,
+        revision: existing.revision + 1,
+        updated_at: now,
+      };
+      await this.save(userId, {
+        ...ds,
+        monthlyBudgets: ds.monthlyBudgets.map((b) => (b.id === existing.id ? updated : b)),
+      });
+      return updated;
+    }
+
+    const created: MonthlyBudget = {
+      id: generateUuid(),
+      user_id: userId,
+      month_key: input.month_key,
+      limit_eur: input.limit_eur,
+      warning_threshold_pct: input.warning_threshold_pct,
+      include_restaurant_in_total: input.include_restaurant_in_total,
+      notes: input.notes ?? null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, {
+      ...ds,
+      monthlyBudgets: [created, ...ds.monthlyBudgets],
+    });
+    return created;
+  }
+
+  /**
+   * Sostituzione esplicita sulle sole occorrenze future del piano (D07):
+   * non tocca le ricette base né alcun log del passato!
+   */
+  async applySubstituteToFutureMeals(
+    userId: string,
+    fromDateIso: string,
+    originalFoodId: string,
+    substituteFoodId: string,
+  ): Promise<{ updatedMealsCount: number }> {
+    const ds = await this.ensureDataset(userId);
+    const subFood = ds.foods.find((f) => f.id === substituteFoodId);
+    if (!subFood) throw new Error('Alimento sostituto non trovato nel catalogo.');
+
+    let updatedCount = 0;
+    const nextPlanned = ds.plannedMeals.map((pm) => {
+      if (pm.plan_date < fromDateIso) return pm;
+      const baseIngs = pm.custom_ingredients_json
+        ? pm.custom_ingredients_json
+        : pm.recipe_id
+          ? ds.recipeIngredients
+              .filter((ri) => ri.recipe_id === pm.recipe_id)
+              .map((ri) => ({ food_id: ri.food_id, quantity: ri.quantity, unit: ri.unit }))
+          : [];
+
+      const hasOriginal = baseIngs.some((i) => i.food_id === originalFoodId);
+      if (!hasOriginal) return pm;
+
+      updatedCount += 1;
+      const replaced = baseIngs.map((i) =>
+        i.food_id === originalFoodId
+          ? { food_id: substituteFoodId, quantity: i.quantity, unit: subFood.unit }
+          : i,
+      );
+      return {
+        ...pm,
+        custom_ingredients_json: replaced,
+        revision: pm.revision + 1,
+      };
+    });
+
+    await this.save(userId, { ...ds, plannedMeals: nextPlanned });
+    return { updatedMealsCount: updatedCount };
   }
 }

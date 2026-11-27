@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeftRight,
-  Calendar,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -12,16 +11,13 @@ import {
   Image as ImageIcon,
   Plus,
   Search,
-  ShoppingBasket,
   Trash2,
 } from 'lucide-react';
 import { useApp } from '../../app/AppContext';
 import {
   addDays,
-  buildMonthGrid,
   formatItalianDayMonth,
   formatItalianLongDate,
-  formatMonthTitle,
   getMondayOfWeek,
   getWeekDates,
   getWeekdayIndex,
@@ -35,7 +31,6 @@ import {
   computeDaySummary,
   computeFoodPricePerKgOrL,
   computeRecipeTotals,
-  computeShoppingPlanMetrics,
   emptyMacros,
   scaleMacros,
 } from '../../domain/nutrition';
@@ -43,7 +38,9 @@ import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/
 import type { Food, MealSlot, PlannedMeal, Recipe } from '../../domain/types';
 import { BottomSheet } from '../../components/BottomSheet';
 import { MealLogSheet, type MealLogSheetMode } from '../today/MealLogSheet';
+import { ShoppingTab } from '../shopping/ShoppingTab';
 import { FoodEditorSheet } from './FoodEditorSheet';
+import { MonthCalendarTab } from './MonthCalendarTab';
 import { RecipeEditorSheet } from './RecipeEditorSheet';
 
 type NutritionTab = 'piano' | 'ricette' | 'alimenti' | 'spesa' | 'mese';
@@ -93,13 +90,6 @@ export function NutritionPage() {
   const [newSlotType, setNewSlotType] = useState<MealSlot>('pranzo');
   const [newSlotRecipeId, setNewSlotRecipeId] = useState<string>('');
   const [logSheetMode, setLogSheetMode] = useState<MealLogSheetMode | null>(null);
-
-  // Mese state
-  const [monthCursor, setMonthCursor] = useState(() => {
-    const [y, m] = todayIso.split('-').map(Number);
-    return { year: y, month0: (m || 1) - 1 };
-  });
-  const [selectedMonthDay, setSelectedMonthDay] = useState(todayIso);
 
   const weekDates = useMemo(() => getWeekDates(weekMonday), [weekMonday]);
 
@@ -157,24 +147,6 @@ export function NutritionPage() {
     return scaleMacros(sum, 1 / daysWithMeals.size);
   }, [weekPlannedMeals, recipesById, ingredientsByRecipeId, foodsById]);
 
-  // Spesa deterministica dalla settimana attiva
-  const shoppingMetrics = useMemo(() => {
-    const mealsForShopping =
-      weekPlannedMeals.length > 0
-        ? weekPlannedMeals
-        : (dataset?.plannedMeals ?? []).filter((pm) => !activePlan || pm.meal_plan_id === activePlan.id);
-
-    return computeShoppingPlanMetrics({
-      plannedMeals: mealsForShopping,
-      recipesById,
-      ingredientsByRecipeId,
-      foodsById,
-      pantryByFoodId: new Map(),
-      actualPurchasesEur: 0,
-      consumedMealLogs: dataset?.mealLogs ?? [],
-    });
-  }, [weekPlannedMeals, dataset?.plannedMeals, dataset?.mealLogs, activePlan, recipesById, ingredientsByRecipeId, foodsById]);
-
   // Ricette filtrate
   const filteredRecipes = useMemo(() => {
     const q = recipeSearch.trim().toLowerCase();
@@ -210,38 +182,6 @@ export function NutritionPage() {
       );
     });
   }, [dataset?.foods, foodSearch, foodCategory]);
-
-  // Griglia Mese
-  const monthCells = useMemo(
-    () => buildMonthGrid(monthCursor.year, monthCursor.month0),
-    [monthCursor],
-  );
-
-  const monthDaySummaries = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof computeDaySummary>>();
-    for (const cell of monthCells) {
-      const pms = (dataset?.plannedMeals ?? []).filter(
-        (pm) => pm.plan_date === cell.isoDate && (!activePlan || pm.meal_plan_id === activePlan.id),
-      );
-      const logs = (dataset?.mealLogs ?? []).filter((l) => l.log_date === cell.isoDate);
-      map.set(
-        cell.isoDate,
-        computeDaySummary({
-          date: cell.isoDate,
-          todayIso,
-          planStartDate: activePlan?.start_date ?? null,
-          plannedMeals: pms,
-          mealLogs: logs,
-          recipesById,
-          ingredientsByRecipeId,
-          foodsById,
-        }),
-      );
-    }
-    return map;
-  }, [monthCells, dataset?.plannedMeals, dataset?.mealLogs, activePlan, todayIso, recipesById, ingredientsByRecipeId, foodsById]);
-
-  const selectedMonthSummary = monthDaySummaries.get(selectedMonthDay) ?? null;
 
   function shiftWeek(delta: number) {
     const nextMon = addDays(weekMonday, delta);
@@ -862,228 +802,17 @@ export function NutritionPage() {
       )}
 
       {/* ====================================================================
-          TAB 4: SPESA (4 metriche rigorosamente separate; acquisti reali M2)
+          TAB 4: SPESA (M2 completo: dispensa, acquisti reali, budget, negozi, mesi)
          ==================================================================== */}
       {tab === 'spesa' && (
-        <div className="stack-md">
-          <div className="kpi-grid kpi-grid-4">
-            <div className="kpi-box">
-              <span className="kpi-label">1. Costo piano (porzioni)</span>
-              <span className="kpi-value">{formatEuro(shoppingMetrics.planned_ingredient_portions_eur)}</span>
-              <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Solo ingredienti nelle dosi del piano
-              </span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-label">2. Da acquistare (cassa)</span>
-              <span className="kpi-value">{formatEuro(shoppingMetrics.initial_checkout_eur)}</span>
-              <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Confezioni intere · dispensa 0
-              </span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-label">3. Speso realmente</span>
-              <span className="kpi-value">{formatEuro(shoppingMetrics.actual_purchases_eur)}</span>
-              <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Transazioni datate in M2
-              </span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-label">Cena fuori (stima separata)</span>
-              <span className="kpi-value">
-                {formatEuro(shoppingMetrics.separate_restaurant_estimate_eur)}
-              </span>
-              <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Piano + cena: {formatEuro(shoppingMetrics.plan_portions_plus_restaurant_eur)}
-              </span>
-            </div>
-          </div>
-
-          <div className="callout callout-forest">
-            <div className="row" style={{ gap: 8 }}>
-              <ShoppingBasket size={17} />
-              <strong>Metriche separate (M1 → M2)</strong>
-            </div>
-            <p style={{ marginTop: 4 }}>
-              In M1 la lista spesa è calcolata deterministicamente dal piano senza mescolare previsione, porzioni e
-              acquisti reali. In <strong>M2</strong> arriveranno dispensa modificabile, spunta acquisto datato con
-              prezzo reale, extra/sostituzioni, budget mensile e confronto negozi.
-            </p>
-          </div>
-
-          <section className="card stack-sm">
-            <h2 className="card-title">Fabbisogno automatico da acquistare</h2>
-            {shoppingMetrics.rows.filter((r) => r.needed_qty > 0).length === 0 ? (
-              <p className="muted">Importa o compila un piano settimanale per calcolare le confezioni necessarie.</p>
-            ) : (
-              <div className="stack-xs">
-                {shoppingMetrics.rows
-                  .filter((r) => r.needed_qty > 0)
-                  .sort((a, b) => a.food.category.localeCompare(b.food.category) || a.food.name.localeCompare(b.food.name))
-                  .map((r) => (
-                    <div
-                      key={r.food.id}
-                      className="card card-strong row-between"
-                      style={{ padding: '10px 12px', borderRadius: 12, flexWrap: 'wrap' }}
-                    >
-                      <div>
-                        <strong>{r.food.name}</strong>{' '}
-                        <span className="badge" style={{ marginLeft: 4 }}>
-                          {r.food.category}
-                        </span>
-                        <div className="muted tnum" style={{ fontSize: '0.8rem', marginTop: 2 }}>
-                          Servono {formatNumber(r.needed_qty, 0)} {r.food.unit}
-                          {r.package_usable_qty
-                            ? ` · Compra ${r.packages_to_buy} conf. da ${formatNumber(r.package_usable_qty, 0)} ${r.food.unit} = ${formatNumber(r.purchased_qty, 0)} ${r.food.unit}`
-                            : ''}
-                        </div>
-                      </div>
-                      <div className="tnum" style={{ textAlign: 'right' }}>
-                        <strong>{formatEuro(r.checkout_estimate_eur)}</strong>
-                        <div className="muted" style={{ fontSize: '0.74rem' }}>
-                          Porzioni: {formatEuro(r.planned_portion_cost_eur)}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            )}
-          </section>
-        </div>
+        <ShoppingTab weekMonday={weekMonday} weekPlannedMeals={weekPlannedMeals} />
       )}
 
       {/* ====================================================================
-          TAB 5: MESE (calendario base M1, senza falsi "saltato")
+          TAB 5: MESE (M2 completo: calendario, indicatori e riepilogo mese)
          ==================================================================== */}
       {tab === 'mese' && (
-        <div className="stack-md">
-          <div className="card stack-sm">
-            <div className="row-between">
-              <div className="row" style={{ gap: 8 }}>
-                <Calendar size={18} color="var(--forest)" />
-                <h2 className="card-title">{formatMonthTitle(monthCursor.year, monthCursor.month0)}</h2>
-              </div>
-              <div className="row" style={{ gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Mese precedente"
-                  onClick={() =>
-                    setMonthCursor((c) =>
-                      c.month0 === 0 ? { year: c.year - 1, month0: 11 } : { year: c.year, month0: c.month0 - 1 },
-                    )
-                  }
-                >
-                  <ChevronLeft size={16} />
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-label="Mese successivo"
-                  onClick={() =>
-                    setMonthCursor((c) =>
-                      c.month0 === 11 ? { year: c.year + 1, month0: 0 } : { year: c.year, month0: c.month0 + 1 },
-                    )
-                  }
-                >
-                  <ChevronRight size={16} />
-                </button>
-              </div>
-            </div>
-
-            <div className="calendar-grid">
-              {WEEKDAY_SHORT_IT.map((wd) => (
-                <div
-                  key={wd}
-                  className="muted"
-                  style={{ textAlign: 'center', fontWeight: 700, fontSize: '0.74rem', paddingBottom: 4 }}
-                >
-                  {wd}
-                </div>
-              ))}
-              {monthCells.map((cell) => {
-                const sum = monthDaySummaries.get(cell.isoDate);
-                const dotColor =
-                  sum?.status === 'complete'
-                    ? 'var(--forest)'
-                    : sum?.status === 'partial'
-                      ? 'var(--amber)'
-                      : sum?.status === 'logged_without_plan'
-                        ? '#3B7A8C'
-                        : sum?.status === 'skipped'
-                          ? 'var(--terracotta)'
-                          : 'transparent';
-                return (
-                  <button
-                    key={cell.isoDate}
-                    type="button"
-                    className={`calendar-cell${cell.inCurrentMonth ? '' : ' outside'}${
-                      selectedMonthDay === cell.isoDate ? ' selected' : ''
-                    }`}
-                    onClick={() => setSelectedMonthDay(cell.isoDate)}
-                  >
-                    <span className="tnum" style={{ fontWeight: cell.isoDate === todayIso ? 800 : 600 }}>
-                      {cell.dayNumber}
-                    </span>
-                    <span className="calendar-dot" style={{ background: dotColor }} />
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="row-wrap" style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-              <span className="row" style={{ gap: 5 }}>
-                <span className="calendar-dot" style={{ background: 'var(--forest)' }} /> Completo
-              </span>
-              <span className="row" style={{ gap: 5 }}>
-                <span className="calendar-dot" style={{ background: 'var(--amber)' }} /> Parziale
-              </span>
-              <span className="row" style={{ gap: 5 }}>
-                <span className="calendar-dot" style={{ background: '#3B7A8C' }} /> Registrato senza piano
-              </span>
-              <span className="row" style={{ gap: 5 }}>
-                <span className="calendar-dot" style={{ background: 'var(--terracotta)' }} /> Saltato esplicitamente
-              </span>
-              <span className="muted">· Giorni futuri o pre-piano non sono mai marcati saltati.</span>
-            </div>
-          </div>
-
-          {selectedMonthSummary && (
-            <div className="card stack-xs">
-              <div className="row-between">
-                <h3 className="card-title">{formatItalianLongDate(selectedMonthDay)}</h3>
-                <span className="badge">
-                  {selectedMonthSummary.status === 'complete'
-                    ? 'Completo'
-                    : selectedMonthSummary.status === 'partial'
-                      ? 'Parziale'
-                      : selectedMonthSummary.status === 'logged_without_plan'
-                        ? 'Registrato senza piano'
-                        : selectedMonthSummary.status === 'skipped'
-                          ? 'Saltato'
-                          : selectedMonthSummary.status === 'future'
-                            ? 'Giorno futuro'
-                            : selectedMonthSummary.status === 'before_plan'
-                              ? 'Prima del piano'
-                              : 'Non registrato'}
-                </span>
-              </div>
-              <p className="subtitle tnum">
-                Pasti registrati: <strong>{selectedMonthSummary.consumedCount}</strong>
-                {selectedMonthSummary.plannedCount > 0
-                  ? ` su ${selectedMonthSummary.plannedCount} previsti`
-                  : ''}
-                {selectedMonthSummary.hasEatingOut ? ' · include pasto fuori casa' : ''}
-              </p>
-              <p className="muted tnum">
-                Registrato:{' '}
-                {selectedMonthSummary.logged
-                  ? `${formatKcal(selectedMonthSummary.logged.kcal)} · P ${formatGrams(selectedMonthSummary.logged.protein_g)}`
-                  : 'Non registrato (—)'}
-              </p>
-            </div>
-          )}
-        </div>
+        <MonthCalendarTab onOpenMealLogSheet={(mode) => setLogSheetMode(mode)} />
       )}
 
       {/* Sheet Scambia Pasto (solo questa occorrenza) */}

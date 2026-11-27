@@ -263,6 +263,104 @@ export interface PendingMutation {
   last_error: string | null;
 }
 
+// =============================================================================
+// M2: NEGOZI, ACQUISTI DATATI, DISPENSA E BUDGET MENSILE
+// =============================================================================
+
+export type PurchaseKind = 'grocery' | 'restaurant' | 'refund' | 'adjustment';
+
+export type PurchaseItemCategory = 'planned' | 'extra' | 'substitute' | 'unattributed';
+
+export type PantryMovementReason =
+  | 'purchase'
+  | 'purchase_reversal'
+  | 'manual_adjustment'
+  | 'consumption'
+  | 'waste'
+  | 'initial_stock';
+
+export interface Store {
+  id: string;
+  user_id: string;
+  name: string;
+  normalized_name: string;
+  city: string | null;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Purchase {
+  id: string;
+  user_id: string;
+  /** Sempre data calendario locale YYYY-MM-DD (mai timestamp soggetto a slittamento fuso) */
+  purchase_date: string;
+  store_id: string | null;
+  store_name_snapshot: string;
+  purchase_kind: PurchaseKind;
+  total_eur: number;
+  linked_purchase_id: string | null;
+  source_document_id: string | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PurchaseItem {
+  id: string;
+  user_id: string;
+  purchase_id: string;
+  food_id: string | null;
+  food_name_snapshot: string;
+  item_category: PurchaseItemCategory;
+  substituted_food_id: string | null;
+  quantity: number | null;
+  unit: Unit | null;
+  package_count: number | null;
+  package_size: number | null;
+  /** null = sconosciuto; 0 = gratuito esplicito */
+  unit_price_eur: number | null;
+  line_total_eur: number;
+  is_promo: boolean;
+  linked_plan_week_start: string | null;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PantryMovement {
+  id: string;
+  user_id: string;
+  food_id: string;
+  movement_date: string; // YYYY-MM-DD
+  delta_quantity: number;
+  unit: Unit;
+  reason: PantryMovementReason;
+  /** Costo per singola unità base (es. €/g o €/ml) al momento del carico acquisto */
+  unit_cost_eur: number | null;
+  purchase_item_id: string | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  created_at: string;
+}
+
+export interface MonthlyBudget {
+  id: string;
+  user_id: string;
+  month_key: string; // YYYY-MM
+  limit_eur: number;
+  warning_threshold_pct: number; // default 80
+  include_restaurant_in_total: boolean;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface UserDataset {
   profile: Profile;
   targets: NutritionTarget[];
@@ -275,5 +373,11 @@ export interface UserDataset {
   waterEvents: WaterEvent[];
   documents: DocumentRecord[];
   importJobs: ImportJobRecord[];
+  // M2
+  stores: Store[];
+  purchases: Purchase[];
+  purchaseItems: PurchaseItem[];
+  pantryMovements: PantryMovement[];
+  monthlyBudgets: MonthlyBudget[];
   lastSyncedAt: string | null;
 }
