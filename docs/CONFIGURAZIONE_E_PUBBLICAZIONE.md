@@ -71,18 +71,22 @@ npm run build       # Build di produzione in dist/
 npm run preview     # Anteprima locale della build statica
 ```
 
-## 4. Pubblicazione statica HTTPS (senza attivare servizi a pagamento in automatico)
+## 4. Pubblicazione statica HTTPS (Cloudflare Pages: `ritmo-bkh.pages.dev`)
 
-La build Vite produce una SPA statica nella cartella `dist/` ospitabile su qualsiasi host HTTPS statico (Cloudflare Pages, Netlify, Vercel, GitHub Pages con fallback SPA, o server Nginx/Caddy personale).
+La build Vite produce una SPA statica nella cartella `dist/` ospitabile su qualsiasi host HTTPS statico (attualmente collegata a Cloudflare Pages su `https://ritmo-bkh.pages.dev`).
 
 1. Comando di build: `npm run build`
 2. Directory pubblicata: `dist`
-3. Variabili pubbliche di build sull'host: `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`
-4. **Fallback SPA obbligatorio**: tutte le rotte interne (`/oggi`, `/alimentazione`, `/documenti`, `/profilo`, ecc.) devono servire `/index.html` con status `200` (evitando 404 al refresh). File predisposti in `public/_redirects` (Netlify/Cloudflare Pages) e documentati per Nginx (`try_files $uri $uri/ /index.html;`).
-5. Aggiorna su Supabase Auth:
-   - *Site URL* → `https://TUO-DOMINIO`
-   - *Redirect URLs* → `https://TUO-DOMINIO/**`
-   - In Google Auth Platform aggiorna le origini JavaScript autorizzate su `https://TUO-DOMINIO`.
-6. **Sicurezza prima del rilascio**:
+3. **Variabili ambiente di build su Cloudflare Pages** (*Settings → Variables and Secrets*, sia Production sia Preview — sono chiavi pubbliche; non inserire mai secret key o password DB):
+   - `VITE_SUPABASE_URL` = `https://ufunjxcxkvitwmeqlmmh.supabase.co`
+   - `VITE_SUPABASE_PUBLISHABLE_KEY` = `sb_publishable_...` (la tua publishable key Supabase)
+   - Dopo averle salvate, esegui **Retry deployment** sull'ultimo deploy perché Vite incorpora le variabili `VITE_*` durante `npm run build`.
+4. **Fallback SPA obbligatorio**: tutte le rotte interne (`/oggi`, `/alimentazione`, `/documenti`, `/profilo`, ecc.) devono servire `/index.html` con status `200` (già predisposto in `public/_redirects` per Cloudflare Pages / Netlify).
+5. Aggiorna su **Supabase Auth → URL Configuration**:
+   - *Site URL* → `https://ritmo-bkh.pages.dev`
+   - *Redirect URLs* → aggiungi `https://ritmo-bkh.pages.dev/**`, `https://*.ritmo-bkh.pages.dev/**`, `http://127.0.0.1:5173/**` e `http://localhost:5173/**`.
+6. Aggiorna in **Google Auth Platform (`ritmo-516011`)**:
+   - *Origini JavaScript autorizzate* → aggiungi `https://ritmo-bkh.pages.dev` (l'URI di reindirizzamento rimane `https://ufunjxcxkvitwmeqlmmh.supabase.co/auth/v1/callback`).
+7. **Sicurezza prima del rilascio**:
    - Verifica che `fixtures/private/` e `.env.local` non siano inclusi in Git né in `dist/`.
    - Rollback: distribuisci il commit/build precedente dal tuo host statico e conserva le migrazioni SQL versionate (le migrazioni additive non distruggono i dati esistenti).
