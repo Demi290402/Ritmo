@@ -884,12 +884,13 @@ a {
   }
 }
 
-/* Toast (positioned safely above mobile bottom nav) */
+/* Toast (in alto su mobile per non coprire mai bottom-sheet, timer o barra inferiore) */
 .toast-container {
   position: fixed;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(var(--nav-height) + 14px + env(safe-area-inset-bottom, 0px));
+  top: calc(var(--header-height) + 8px);
+  bottom: auto;
   z-index: 110;
   width: min(92vw, 440px);
   display: flex;
@@ -900,6 +901,7 @@ a {
 
 @media (min-width: 960px) {
   .toast-container {
+    top: auto;
     bottom: 24px;
   }
 }

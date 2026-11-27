@@ -37,9 +37,24 @@ export interface Profile {
   descriptive_goal: string | null;
   theme_preference: ThemePreference;
   onboarding_completed_at: string | null;
+  reminder_preferences_json?: ReminderPreferences;
+  custom_day_categories_json?: string[];
   revision: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReminderPreferences {
+  meals_enabled: boolean;
+  meal_times: Record<string, string>; // es. { colazione: '08:00', pranzo: '13:00', cena: '20:00' }
+  water_enabled: boolean;
+  water_times: string[]; // es. ['10:30', '15:30', '18:30']
+  workout_enabled: boolean;
+  workout_time: string;
+  sunday_summary_enabled: boolean;
+  sunday_summary_time: string;
+  budget_alerts_enabled: boolean;
+  discreet_lockscreen_text: boolean;
 }
 
 export interface NutritionTarget {
@@ -361,6 +376,247 @@ export interface MonthlyBudget {
   updated_at: string;
 }
 
+// =============================================================================
+// M3: ALLENAMENTO, CORPO E GIORNATA
+// =============================================================================
+
+export type ExerciseLoadType =
+  | 'external_total'
+  | 'dumbbell_per_hand'
+  | 'bodyweight'
+  | 'assisted'
+  | 'machine';
+
+export type WorkoutSessionStatus = 'in_progress' | 'paused' | 'completed' | 'abandoned';
+
+export type CardioActivityType =
+  | 'running'
+  | 'walking'
+  | 'cycling'
+  | 'rowing'
+  | 'swimming'
+  | 'mixed'
+  | 'other';
+
+export interface Exercise {
+  id: string;
+  user_id: string;
+  name: string;
+  normalized_name: string;
+  muscle_group: string;
+  load_type: ExerciseLoadType;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkoutTemplate {
+  id: string;
+  user_id: string;
+  name: string;
+  /** 0 = Lunedì .. 6 = Domenica */
+  weekdays: number[];
+  estimated_minutes: number | null;
+  notes: string | null;
+  is_active: boolean;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkoutTemplateExercise {
+  id: string;
+  user_id: string;
+  template_id: string;
+  exercise_id: string;
+  sort_order: number;
+  target_sets: number;
+  rep_range_min: number;
+  rep_range_max: number;
+  initial_load_kg: number | null;
+  load_type: ExerciseLoadType;
+  rest_seconds: number;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkoutSession {
+  id: string;
+  user_id: string;
+  template_id: string | null;
+  template_name_snapshot: string;
+  session_date: string; // YYYY-MM-DD
+  started_at: string; // ISO UTC
+  ended_at: string | null;
+  status: WorkoutSessionStatus;
+  rpe_1_10: number | null;
+  rest_timer_end_at: string | null;
+  rest_timer_duration_sec: number | null;
+  rest_timer_paused_remaining_sec: number | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkoutSet {
+  id: string;
+  user_id: string;
+  session_id: string;
+  exercise_id: string | null;
+  exercise_name_snapshot: string;
+  exercise_order: number;
+  set_number: number;
+  target_reps_label: string | null;
+  load_type: ExerciseLoadType;
+  reps: number | null;
+  /** null = carico non indicato / corpo libero; 0 = esplicito zero kg */
+  load_kg: number | null;
+  confirmed: boolean;
+  confirmed_at: string | null;
+  rest_seconds: number;
+  is_extra_set: boolean;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CardioSegment {
+  label: string;
+  activity_type: 'running' | 'walking' | 'cycling' | 'rowing' | 'swimming' | 'other';
+  distance_km: number;
+  duration_seconds: number;
+}
+
+export interface CardioLog {
+  id: string;
+  user_id: string;
+  log_date: string; // YYYY-MM-DD
+  activity_type: CardioActivityType;
+  distance_km: number;
+  duration_seconds: number;
+  segments_json: CardioSegment[];
+  rpe_1_10: number | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type BodyMeasurementSource = 'manual' | 'bia_inbody' | 'caliper' | 'professional';
+
+export interface BodyMeasurement {
+  id: string;
+  user_id: string;
+  measure_date: string; // YYYY-MM-DD
+  measured_at: string; // ISO UTC
+  source_kind: BodyMeasurementSource;
+  device_name: string | null;
+  conditions_note: string | null;
+  weight_kg: number | null;
+  body_fat_pct: number | null;
+  measured_fat_mass_kg: number | null;
+  measured_fat_free_mass_kg: number | null;
+  skeletal_muscle_mass_kg: number | null;
+  bmr_kcal: number | null;
+  visceral_level: number | null;
+  waist_cm: number | null;
+  waist_site: string | null;
+  neck_cm: number | null;
+  chest_cm: number | null;
+  hips_cm: number | null;
+  arm_left_relaxed_cm: number | null;
+  arm_right_relaxed_cm: number | null;
+  arm_left_flexed_cm: number | null;
+  arm_right_flexed_cm: number | null;
+  thigh_left_cm: number | null;
+  thigh_right_cm: number | null;
+  calf_left_cm: number | null;
+  calf_right_cm: number | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type BodyPhotoPose = 'front' | 'side' | 'back' | 'other';
+
+export interface BodyPhoto {
+  id: string;
+  user_id: string;
+  photo_date: string; // YYYY-MM-DD
+  taken_at: string;
+  pose_label: BodyPhotoPose;
+  storage_path: string;
+  mime_type: string;
+  size_bytes: number;
+  measurement_id: string | null;
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type DayTimeBucket = 'morning' | 'afternoon' | 'evening' | 'inbox';
+export type DayActivityStatus = 'todo' | 'done' | 'postponed';
+export type DayTemplateKind = 'office' | 'home_study' | 'weekend' | 'custom';
+
+export interface DayTemplateBlock {
+  temp_id: string;
+  title: string;
+  category: string;
+  time_bucket: DayTimeBucket;
+  start_time: string | null; // HH:MM
+  duration_minutes: number | null;
+  is_fixed: boolean;
+  parent_temp_id?: string | null;
+  notes?: string | null;
+}
+
+export interface DayTemplate {
+  id: string;
+  user_id: string;
+  name: string;
+  template_kind: DayTemplateKind;
+  blocks_json: DayTemplateBlock[];
+  notes: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DayActivity {
+  id: string;
+  user_id: string;
+  activity_date: string | null; // YYYY-MM-DD oppure null se inbox generale
+  title: string;
+  category: string;
+  time_bucket: DayTimeBucket;
+  start_time: string | null; // HH:MM
+  duration_minutes: number | null;
+  is_fixed: boolean;
+  parent_activity_id: string | null;
+  is_priority: boolean;
+  priority_rank: number | null;
+  status: DayActivityStatus;
+  completed_at: string | null;
+  sort_order: number;
+  recurrence_rule: string | null;
+  notes: string | null;
+  client_mutation_id: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface UserDataset {
   profile: Profile;
   targets: NutritionTarget[];
@@ -379,5 +635,16 @@ export interface UserDataset {
   purchaseItems: PurchaseItem[];
   pantryMovements: PantryMovement[];
   monthlyBudgets: MonthlyBudget[];
+  // M3
+  exercises: Exercise[];
+  workoutTemplates: WorkoutTemplate[];
+  workoutTemplateExercises: WorkoutTemplateExercise[];
+  workoutSessions: WorkoutSession[];
+  workoutSets: WorkoutSet[];
+  cardioLogs: CardioLog[];
+  bodyMeasurements: BodyMeasurement[];
+  bodyPhotos: BodyPhoto[];
+  dayTemplates: DayTemplate[];
+  dayActivities: DayActivity[];
   lastSyncedAt: string | null;
 }

@@ -1,6 +1,15 @@
 import { addDays } from '../domain/dates';
+import { DEFAULT_DAY_CATEGORIES, MAX_DAILY_PRIORITIES } from '../domain/day';
+import { normalizeExerciseName } from '../domain/workouts';
 import type {
+  BodyMeasurement,
+  BodyPhoto,
+  CardioLog,
+  DayActivity,
+  DayTemplate,
+  DayTemplateBlock,
   DocumentRecord,
+  Exercise,
   Food,
   ImportJobRecord,
   MealLog,
@@ -20,10 +29,17 @@ import type {
   Unit,
   UserDataset,
   WaterEvent,
+  WorkoutSession,
+  WorkoutSet,
+  WorkoutTemplate,
+  WorkoutTemplateExercise,
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import {
+  deletePrivateMediaBlob,
   generateUuid,
+  getPrivateMediaBlob,
+  putPrivateMediaBlob,
   readAppliedMutation,
   readCachedDataset,
   recordAppliedMutation,
@@ -31,17 +47,29 @@ import {
 } from '../offline/idbStore';
 import {
   createEmptyUserDataset,
+  DEFAULT_REMINDER_PREFERENCES,
+  type AddExtraWorkoutSetInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
+  type LogBodyMeasurementInput,
+  type LogCardioInput,
   type LogMealInput,
   type RecordPurchaseInput,
   type RitmoRepository,
   type SaveMonthlyBudgetInput,
   type SaveTargetInput,
+  type StartWorkoutSessionInput,
   type UpdateMealLogPatch,
   type UpdatePurchaseInput,
+  type UpdateWorkoutSessionPatch,
+  type UpdateWorkoutSetPatch,
+  type UploadBodyPhotoInput,
+  type UpsertDayActivityInput,
+  type UpsertDayTemplateInput,
+  type UpsertExerciseInput,
   type UpsertFoodInput,
   type UpsertRecipeInput,
+  type UpsertWorkoutTemplateInput,
 } from './repository';
 
 /**
@@ -58,14 +86,31 @@ export class LocalSandboxRepository implements RitmoRepository {
       if (existing.profile.id !== userId) {
         throw new Error('Violazione isolamento utente locale.');
       }
-      // Compatibilità retroattiva con cache IndexedDB create in M1
+      // Compatibilità retroattiva con cache IndexedDB create in M1/M2
       return {
         ...existing,
+        profile: {
+          ...existing.profile,
+          reminder_preferences_json:
+            existing.profile.reminder_preferences_json ?? { ...DEFAULT_REMINDER_PREFERENCES },
+          custom_day_categories_json:
+            existing.profile.custom_day_categories_json ?? [...DEFAULT_DAY_CATEGORIES],
+        },
         stores: existing.stores ?? [],
         purchases: existing.purchases ?? [],
         purchaseItems: existing.purchaseItems ?? [],
         pantryMovements: existing.pantryMovements ?? [],
         monthlyBudgets: existing.monthlyBudgets ?? [],
+        exercises: existing.exercises ?? [],
+        workoutTemplates: existing.workoutTemplates ?? [],
+        workoutTemplateExercises: existing.workoutTemplateExercises ?? [],
+        workoutSessions: existing.workoutSessions ?? [],
+        workoutSets: existing.workoutSets ?? [],
+        cardioLogs: existing.cardioLogs ?? [],
+        bodyMeasurements: existing.bodyMeasurements ?? [],
+        bodyPhotos: existing.bodyPhotos ?? [],
+        dayTemplates: existing.dayTemplates ?? [],
+        dayActivities: existing.dayActivities ?? [],
       };
     }
     const fresh = createEmptyUserDataset(userId, fallbackDisplayName);
@@ -99,6 +144,8 @@ export class LocalSandboxRepository implements RitmoRepository {
         | 'descriptive_goal'
         | 'theme_preference'
         | 'onboarding_completed_at'
+        | 'reminder_preferences_json'
+        | 'custom_day_categories_json'
       >
     >,
   ): Promise<Profile> {
@@ -1318,5 +1365,752 @@ export class LocalSandboxRepository implements RitmoRepository {
 
     await this.save(userId, { ...ds, plannedMeals: nextPlanned });
     return { updatedMealsCount: updatedCount };
+  }
+
+  // ===========================================================================
+  // M3: ALLENAMENTO
+  // ===========================================================================
+
+  async upsertExercise(userId: string, input: UpsertExerciseInput): Promise<Exercise> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const norm = normalizeExerciseName(input.name);
+    const existing = input.id
+      ? ds.exercises.find((e) => e.id === input.id && e.user_id === userId)
+      : ds.exercises.find((e) => e.normalized_name === norm && e.user_id === userId);
+
+    if (existing) {
+      const updated: Exercise = {
+        ...existing,
+        name: input.name.trim(),
+        normalized_name: norm,
+        muscle_group: input.muscle_group.trim() || 'Generale',
+        load_type: input.load_type,
+        notes: input.notes ?? null,
+        revision: existing.revision + 1,
+        updated_at: now,
+      };
+      await this.save(userId, {
+        ...ds,
+        exercises: ds.exercises.map((e) => (e.id === existing.id ? updated : e)),
+      });
+      return updated;
+    }
+
+    const created: Exercise = {
+      id: input.id ?? generateUuid(),
+      user_id: userId,
+      name: input.name.trim(),
+      normalized_name: norm,
+      muscle_group: input.muscle_group.trim() || 'Generale',
+      load_type: input.load_type,
+      notes: input.notes ?? null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, { ...ds, exercises: [...ds.exercises, created] });
+    return created;
+  }
+
+  async upsertWorkoutTemplate(
+    userId: string,
+    input: UpsertWorkoutTemplateInput,
+  ): Promise<{ template: WorkoutTemplate; exercises: WorkoutTemplateExercise[] }> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    let exercisesList = [...ds.exercises];
+
+    const resolvedExIds: string[] = [];
+    for (const item of input.exercises) {
+      const norm = normalizeExerciseName(item.exercise_name);
+      let found = item.exercise_id
+        ? exercisesList.find((e) => e.id === item.exercise_id)
+        : exercisesList.find((e) => e.normalized_name === norm);
+      if (!found) {
+        found = {
+          id: generateUuid(),
+          user_id: userId,
+          name: item.exercise_name.trim(),
+          normalized_name: norm,
+          muscle_group: item.muscle_group?.trim() || 'Generale',
+          load_type: item.load_type,
+          notes: null,
+          revision: 1,
+          created_at: now,
+          updated_at: now,
+        };
+        exercisesList.push(found);
+      }
+      resolvedExIds.push(found.id);
+    }
+
+    const existing = input.id
+      ? ds.workoutTemplates.find((t) => t.id === input.id && t.user_id === userId)
+      : undefined;
+    const templateId = existing ? existing.id : (input.id ?? generateUuid());
+    const template: WorkoutTemplate = {
+      id: templateId,
+      user_id: userId,
+      name: input.name.trim(),
+      weekdays: [...new Set(input.weekdays)].filter((d) => d >= 0 && d <= 6).sort(),
+      estimated_minutes: input.estimated_minutes,
+      notes: input.notes ?? null,
+      is_active: input.is_active ?? true,
+      revision: existing ? existing.revision + 1 : 1,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+
+    const templateExercises: WorkoutTemplateExercise[] = input.exercises.map((item, idx) => ({
+      id: generateUuid(),
+      user_id: userId,
+      template_id: templateId,
+      exercise_id: resolvedExIds[idx],
+      sort_order: item.sort_order ?? idx,
+      target_sets: Math.max(1, Math.round(item.target_sets)),
+      rep_range_min: Math.max(1, Math.round(item.rep_range_min)),
+      rep_range_max: Math.max(Math.round(item.rep_range_min), Math.round(item.rep_range_max)),
+      initial_load_kg: item.initial_load_kg,
+      load_type: item.load_type,
+      rest_seconds: Math.max(0, Math.round(item.rest_seconds)),
+      notes: item.notes ?? null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    }));
+
+    const workoutTemplates = existing
+      ? ds.workoutTemplates.map((t) => (t.id === templateId ? template : t))
+      : [...ds.workoutTemplates, template];
+
+    const workoutTemplateExercises = [
+      ...ds.workoutTemplateExercises.filter((wte) => wte.template_id !== templateId),
+      ...templateExercises,
+    ];
+
+    await this.save(userId, {
+      ...ds,
+      exercises: exercisesList,
+      workoutTemplates,
+      workoutTemplateExercises,
+    });
+    return { template, exercises: templateExercises };
+  }
+
+  async deleteWorkoutTemplate(userId: string, templateId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      workoutTemplates: ds.workoutTemplates.filter((t) => t.id !== templateId),
+      workoutTemplateExercises: ds.workoutTemplateExercises.filter(
+        (wte) => wte.template_id !== templateId,
+      ),
+    });
+  }
+
+  async startWorkoutSession(
+    userId: string,
+    mutationId: string,
+    input: StartWorkoutSessionInput,
+  ): Promise<{ session: WorkoutSession; sets: WorkoutSet[]; deduplicated: boolean }> {
+    const prev = await readAppliedMutation<{ session: WorkoutSession; sets: WorkoutSet[] }>(
+      userId,
+      mutationId,
+    );
+    if (prev) {
+      return { ...prev, deduplicated: true };
+    }
+
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const sessionId = generateUuid();
+
+    const session: WorkoutSession = {
+      id: sessionId,
+      user_id: userId,
+      template_id: input.template_id,
+      template_name_snapshot: input.template_name_snapshot,
+      session_date: input.session_date,
+      started_at: now,
+      ended_at: null,
+      status: 'in_progress',
+      rpe_1_10: null,
+      rest_timer_end_at: null,
+      rest_timer_duration_sec: null,
+      rest_timer_paused_remaining_sec: null,
+      notes: input.notes ?? null,
+      client_mutation_id: mutationId,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const sets: WorkoutSet[] = input.sets.map((s) => ({
+      id: generateUuid(),
+      user_id: userId,
+      session_id: sessionId,
+      exercise_id: s.exercise_id,
+      exercise_name_snapshot: s.exercise_name_snapshot,
+      exercise_order: s.exercise_order,
+      set_number: s.set_number,
+      target_reps_label: s.target_reps_label,
+      load_type: s.load_type,
+      reps: s.reps,
+      load_kg: s.load_kg,
+      confirmed: false, // Mai pre-confermata (A01)
+      confirmed_at: null,
+      rest_seconds: s.rest_seconds,
+      is_extra_set: false,
+      notes: s.notes ?? null,
+      client_mutation_id: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    }));
+
+    await this.save(userId, {
+      ...ds,
+      workoutSessions: [session, ...ds.workoutSessions],
+      workoutSets: [...ds.workoutSets, ...sets],
+    });
+    await recordAppliedMutation(userId, mutationId, 'start_workout_session', { session, sets });
+    return { session, sets, deduplicated: false };
+  }
+
+  async updateWorkoutSession(
+    userId: string,
+    sessionId: string,
+    patch: UpdateWorkoutSessionPatch,
+  ): Promise<WorkoutSession> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.workoutSessions.find((s) => s.id === sessionId && s.user_id === userId);
+    if (!existing) throw new Error('Sessione allenamento non trovata.');
+    const updated: WorkoutSession = {
+      ...existing,
+      ...patch,
+      revision: existing.revision + 1,
+      updated_at: new Date().toISOString(),
+    };
+    await this.save(userId, {
+      ...ds,
+      workoutSessions: ds.workoutSessions.map((s) => (s.id === sessionId ? updated : s)),
+    });
+    return updated;
+  }
+
+  async updateWorkoutSet(
+    userId: string,
+    setId: string,
+    patch: UpdateWorkoutSetPatch,
+  ): Promise<WorkoutSet> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.workoutSets.find((s) => s.id === setId && s.user_id === userId);
+    if (!existing) throw new Error('Serie non trovata.');
+    const updated: WorkoutSet = {
+      ...existing,
+      ...patch,
+      revision: existing.revision + 1,
+      updated_at: new Date().toISOString(),
+    };
+    await this.save(userId, {
+      ...ds,
+      workoutSets: ds.workoutSets.map((s) => (s.id === setId ? updated : s)),
+    });
+    return updated;
+  }
+
+  async addExtraWorkoutSet(userId: string, input: AddExtraWorkoutSetInput): Promise<WorkoutSet> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const created: WorkoutSet = {
+      id: generateUuid(),
+      user_id: userId,
+      session_id: input.session_id,
+      exercise_id: input.exercise_id,
+      exercise_name_snapshot: input.exercise_name_snapshot,
+      exercise_order: input.exercise_order,
+      set_number: input.set_number,
+      target_reps_label: input.target_reps_label,
+      load_type: input.load_type,
+      reps: input.reps,
+      load_kg: input.load_kg,
+      confirmed: false,
+      confirmed_at: null,
+      rest_seconds: input.rest_seconds,
+      is_extra_set: true,
+      notes: null,
+      client_mutation_id: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, { ...ds, workoutSets: [...ds.workoutSets, created] });
+    return created;
+  }
+
+  async deleteWorkoutSet(userId: string, setId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      workoutSets: ds.workoutSets.filter((s) => s.id !== setId),
+    });
+  }
+
+  async deleteWorkoutSession(userId: string, sessionId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      workoutSessions: ds.workoutSessions.filter((s) => s.id !== sessionId),
+      workoutSets: ds.workoutSets.filter((s) => s.session_id !== sessionId),
+    });
+  }
+
+  async logCardio(
+    userId: string,
+    mutationId: string,
+    input: LogCardioInput,
+  ): Promise<{ log: CardioLog; deduplicated: boolean }> {
+    const prev = await readAppliedMutation<{ log: CardioLog }>(userId, mutationId);
+    if (prev) return { log: prev.log, deduplicated: true };
+
+    if (!Number.isFinite(input.distance_km) || input.distance_km <= 0) {
+      throw new Error('Inserisci una distanza valida maggiore di zero.');
+    }
+    if (!Number.isFinite(input.duration_seconds) || input.duration_seconds <= 0) {
+      throw new Error('Inserisci una durata valida maggiore di zero.');
+    }
+
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const log: CardioLog = {
+      id: generateUuid(),
+      user_id: userId,
+      log_date: input.log_date,
+      activity_type: input.activity_type,
+      distance_km: input.distance_km,
+      duration_seconds: Math.round(input.duration_seconds),
+      segments_json: input.segments_json ?? [],
+      rpe_1_10: input.rpe_1_10 ?? null,
+      notes: input.notes ?? null,
+      client_mutation_id: mutationId,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, { ...ds, cardioLogs: [log, ...ds.cardioLogs] });
+    await recordAppliedMutation(userId, mutationId, 'log_cardio', { log });
+    return { log, deduplicated: false };
+  }
+
+  async deleteCardioLog(userId: string, logId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      cardioLogs: ds.cardioLogs.filter((c) => c.id !== logId),
+    });
+  }
+
+  // ===========================================================================
+  // M3: CORPO (MISURE, COMPOSIZIONE E FOTO PRIVATE — MAI MODIFICA TARGET DIETA!)
+  // ===========================================================================
+
+  async logBodyMeasurement(
+    userId: string,
+    mutationId: string,
+    input: LogBodyMeasurementInput,
+  ): Promise<{ measurement: BodyMeasurement; deduplicated: boolean }> {
+    const prev = await readAppliedMutation<{ measurement: BodyMeasurement }>(userId, mutationId);
+    if (prev) return { measurement: prev.measurement, deduplicated: true };
+
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const measurement: BodyMeasurement = {
+      id: generateUuid(),
+      user_id: userId,
+      measure_date: input.measure_date,
+      measured_at: input.measured_at ?? now,
+      source_kind: input.source_kind,
+      device_name: input.device_name ?? null,
+      conditions_note: input.conditions_note ?? null,
+      weight_kg: input.weight_kg ?? null,
+      body_fat_pct: input.body_fat_pct ?? null,
+      measured_fat_mass_kg: input.measured_fat_mass_kg ?? null,
+      measured_fat_free_mass_kg: input.measured_fat_free_mass_kg ?? null,
+      skeletal_muscle_mass_kg: input.skeletal_muscle_mass_kg ?? null,
+      bmr_kcal: input.bmr_kcal ?? null,
+      visceral_level: input.visceral_level ?? null,
+      waist_cm: input.waist_cm ?? null,
+      waist_site: input.waist_site ?? null,
+      neck_cm: input.neck_cm ?? null,
+      chest_cm: input.chest_cm ?? null,
+      hips_cm: input.hips_cm ?? null,
+      arm_left_relaxed_cm: input.arm_left_relaxed_cm ?? null,
+      arm_right_relaxed_cm: input.arm_right_relaxed_cm ?? null,
+      arm_left_flexed_cm: input.arm_left_flexed_cm ?? null,
+      arm_right_flexed_cm: input.arm_right_flexed_cm ?? null,
+      thigh_left_cm: input.thigh_left_cm ?? null,
+      thigh_right_cm: input.thigh_right_cm ?? null,
+      calf_left_cm: input.calf_left_cm ?? null,
+      calf_right_cm: input.calf_right_cm ?? null,
+      notes: input.notes ?? null,
+      client_mutation_id: mutationId,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    // Invariante B03: `targets` resta assolutamente intatto
+    await this.save(userId, {
+      ...ds,
+      bodyMeasurements: [measurement, ...ds.bodyMeasurements],
+    });
+    await recordAppliedMutation(userId, mutationId, 'log_body_measurement', { measurement });
+    return { measurement, deduplicated: false };
+  }
+
+  async updateBodyMeasurement(
+    userId: string,
+    measurementId: string,
+    input: Partial<LogBodyMeasurementInput>,
+  ): Promise<BodyMeasurement> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.bodyMeasurements.find((m) => m.id === measurementId && m.user_id === userId);
+    if (!existing) throw new Error('Misurazione non trovata.');
+    const updated: BodyMeasurement = {
+      ...existing,
+      ...input,
+      id: existing.id,
+      user_id: userId,
+      revision: existing.revision + 1,
+      updated_at: new Date().toISOString(),
+    };
+    await this.save(userId, {
+      ...ds,
+      bodyMeasurements: ds.bodyMeasurements.map((m) => (m.id === measurementId ? updated : m)),
+    });
+    return updated;
+  }
+
+  async deleteBodyMeasurement(userId: string, measurementId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      bodyMeasurements: ds.bodyMeasurements.filter((m) => m.id !== measurementId),
+      bodyPhotos: ds.bodyPhotos.map((p) =>
+        p.measurement_id === measurementId ? { ...p, measurement_id: null } : p,
+      ),
+    });
+  }
+
+  async uploadBodyPhoto(userId: string, input: UploadBodyPhotoInput): Promise<BodyPhoto> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const id = generateUuid();
+    const ext = input.file_name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const storagePath = `${userId}/body/${id}.${ext}`;
+
+    await putPrivateMediaBlob(userId, storagePath, input.file, input.mime_type);
+
+    const photo: BodyPhoto = {
+      id,
+      user_id: userId,
+      photo_date: input.photo_date,
+      taken_at: now,
+      pose_label: input.pose_label,
+      storage_path: storagePath,
+      mime_type: input.mime_type,
+      size_bytes: input.file.size,
+      measurement_id: input.measurement_id ?? null,
+      notes: input.notes ?? null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    await this.save(userId, { ...ds, bodyPhotos: [photo, ...ds.bodyPhotos] });
+    return photo;
+  }
+
+  async getBodyPhotoUrl(userId: string, storagePath: string): Promise<string | null> {
+    if (!storagePath.startsWith(`${userId}/`)) {
+      return null; // Protezione ownership percorso
+    }
+    const found = await getPrivateMediaBlob(userId, storagePath);
+    if (!found) return null;
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      return URL.createObjectURL(found.blob);
+    }
+    return null;
+  }
+
+  async deleteBodyPhoto(userId: string, photoId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.bodyPhotos.find((p) => p.id === photoId && p.user_id === userId);
+    if (existing) {
+      await deletePrivateMediaBlob(userId, existing.storage_path);
+    }
+    await this.save(userId, {
+      ...ds,
+      bodyPhotos: ds.bodyPhotos.filter((p) => p.id !== photoId),
+    });
+  }
+
+  // ===========================================================================
+  // M3: GIORNATA (MODELLI, ATTIVITÀ, PRIORITÀ E RIORDINO)
+  // ===========================================================================
+
+  async upsertDayTemplate(userId: string, input: UpsertDayTemplateInput): Promise<DayTemplate> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const existing = input.id
+      ? ds.dayTemplates.find((t) => t.id === input.id && t.user_id === userId)
+      : undefined;
+
+    if (existing) {
+      const updated: DayTemplate = {
+        ...existing,
+        name: input.name.trim(),
+        template_kind: input.template_kind,
+        blocks_json: input.blocks_json,
+        notes: input.notes ?? null,
+        revision: existing.revision + 1,
+        updated_at: now,
+      };
+      await this.save(userId, {
+        ...ds,
+        dayTemplates: ds.dayTemplates.map((t) => (t.id === existing.id ? updated : t)),
+      });
+      return updated;
+    }
+
+    const created: DayTemplate = {
+      id: input.id ?? generateUuid(),
+      user_id: userId,
+      name: input.name.trim(),
+      template_kind: input.template_kind,
+      blocks_json: input.blocks_json,
+      notes: input.notes ?? null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, { ...ds, dayTemplates: [...ds.dayTemplates, created] });
+    return created;
+  }
+
+  async deleteDayTemplate(userId: string, templateId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      dayTemplates: ds.dayTemplates.filter((t) => t.id !== templateId),
+    });
+  }
+
+  async applyDayTemplate(
+    userId: string,
+    dateIso: string,
+    blocks: DayTemplateBlock[],
+  ): Promise<DayActivity[]> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const tempToRealId = new Map<string, string>();
+    for (const b of blocks) {
+      tempToRealId.set(b.temp_id, generateUuid());
+    }
+
+    const baseOrder = ds.dayActivities.filter((a) => a.activity_date === dateIso).length;
+    const created: DayActivity[] = blocks.map((b, idx) => ({
+      id: tempToRealId.get(b.temp_id)!,
+      user_id: userId,
+      activity_date: dateIso,
+      title: b.title,
+      category: b.category,
+      time_bucket: b.time_bucket,
+      start_time: b.start_time,
+      duration_minutes: b.duration_minutes,
+      is_fixed: b.is_fixed,
+      parent_activity_id: b.parent_temp_id ? (tempToRealId.get(b.parent_temp_id) ?? null) : null,
+      is_priority: false,
+      priority_rank: null,
+      status: 'todo',
+      completed_at: null,
+      sort_order: baseOrder + idx,
+      recurrence_rule: null,
+      notes: b.notes ?? null,
+      client_mutation_id: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    }));
+
+    await this.save(userId, { ...ds, dayActivities: [...ds.dayActivities, ...created] });
+    return created;
+  }
+
+  async upsertDayActivity(userId: string, input: UpsertDayActivityInput): Promise<DayActivity> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const existing = input.id
+      ? ds.dayActivities.find((a) => a.id === input.id && a.user_id === userId)
+      : undefined;
+
+    const targetDate = input.activity_date;
+    const wantPriority = input.is_priority ?? existing?.is_priority ?? false;
+    if (wantPriority) {
+      const otherPriorities = ds.dayActivities.filter(
+        (a) => a.activity_date === targetDate && a.is_priority && a.id !== existing?.id,
+      );
+      if (otherPriorities.length >= MAX_DAILY_PRIORITIES) {
+        throw new Error(
+          `Puoi avere al massimo ${MAX_DAILY_PRIORITIES} priorità per questa giornata. Sostituiscine una prima di aggiungerla.`,
+        );
+      }
+    }
+
+    if (existing) {
+      const updated: DayActivity = {
+        ...existing,
+        activity_date: input.activity_date,
+        title: input.title.trim(),
+        category: input.category,
+        time_bucket: input.time_bucket,
+        start_time: input.start_time !== undefined ? input.start_time : existing.start_time,
+        duration_minutes:
+          input.duration_minutes !== undefined ? input.duration_minutes : existing.duration_minutes,
+        is_fixed: input.is_fixed !== undefined ? input.is_fixed : existing.is_fixed,
+        parent_activity_id:
+          input.parent_activity_id !== undefined
+            ? input.parent_activity_id
+            : existing.parent_activity_id,
+        is_priority: wantPriority,
+        priority_rank: wantPriority ? (input.priority_rank ?? existing.priority_rank ?? 1) : null,
+        status: input.status ?? existing.status,
+        completed_at:
+          input.status === 'done'
+            ? (input.completed_at ?? existing.completed_at ?? now)
+            : input.status
+              ? null
+              : existing.completed_at,
+        sort_order: input.sort_order !== undefined ? input.sort_order : existing.sort_order,
+        recurrence_rule:
+          input.recurrence_rule !== undefined ? input.recurrence_rule : existing.recurrence_rule,
+        notes: input.notes !== undefined ? input.notes : existing.notes,
+        revision: existing.revision + 1,
+        updated_at: now,
+      };
+      await this.save(userId, {
+        ...ds,
+        dayActivities: ds.dayActivities.map((a) => (a.id === existing.id ? updated : a)),
+      });
+      return updated;
+    }
+
+    const sameBucket = ds.dayActivities.filter(
+      (a) => a.activity_date === input.activity_date && a.time_bucket === input.time_bucket,
+    );
+    const created: DayActivity = {
+      id: input.id ?? generateUuid(),
+      user_id: userId,
+      activity_date: input.activity_date,
+      title: input.title.trim(),
+      category: input.category || 'Personale',
+      time_bucket: input.time_bucket,
+      start_time: input.start_time ?? null,
+      duration_minutes: input.duration_minutes ?? null,
+      is_fixed: input.is_fixed ?? false,
+      parent_activity_id: input.parent_activity_id ?? null,
+      is_priority: wantPriority,
+      priority_rank: wantPriority ? (input.priority_rank ?? 1) : null,
+      status: input.status ?? 'todo',
+      completed_at: input.status === 'done' ? now : null,
+      sort_order: input.sort_order ?? sameBucket.length,
+      recurrence_rule: input.recurrence_rule ?? null,
+      notes: input.notes ?? null,
+      client_mutation_id: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    await this.save(userId, { ...ds, dayActivities: [...ds.dayActivities, created] });
+    return created;
+  }
+
+  async deleteDayActivity(userId: string, activityId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    await this.save(userId, {
+      ...ds,
+      dayActivities: ds.dayActivities
+        .filter((a) => a.id !== activityId)
+        .map((a) =>
+          a.parent_activity_id === activityId ? { ...a, parent_activity_id: null } : a,
+        ),
+    });
+  }
+
+  async setDayActivityPriority(
+    userId: string,
+    activityId: string,
+    isPriority: boolean,
+    replaceActivityId: string | null = null,
+  ): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const target = ds.dayActivities.find((a) => a.id === activityId && a.user_id === userId);
+    if (!target) throw new Error('Attività non trovata.');
+    const now = new Date().toISOString();
+
+    let next = ds.dayActivities.map((a) =>
+      replaceActivityId && a.id === replaceActivityId
+        ? { ...a, is_priority: false, priority_rank: null, revision: a.revision + 1, updated_at: now }
+        : a,
+    );
+
+    if (isPriority) {
+      const currentPriorities = next.filter(
+        (a) => a.activity_date === target.activity_date && a.is_priority && a.id !== activityId,
+      );
+      if (currentPriorities.length >= MAX_DAILY_PRIORITIES) {
+        throw new Error(
+          `Limite massimo di ${MAX_DAILY_PRIORITIES} priorità raggiunto per questa giornata. Scegli quale priorità sostituire.`,
+        );
+      }
+      next = next.map((a) =>
+        a.id === activityId
+          ? {
+              ...a,
+              is_priority: true,
+              priority_rank: currentPriorities.length + 1,
+              revision: a.revision + 1,
+              updated_at: now,
+            }
+          : a,
+      );
+    } else {
+      next = next.map((a) =>
+        a.id === activityId
+          ? { ...a, is_priority: false, priority_rank: null, revision: a.revision + 1, updated_at: now }
+          : a,
+      );
+    }
+
+    await this.save(userId, { ...ds, dayActivities: next });
+  }
+
+  async reorderDayActivities(
+    userId: string,
+    updates: Array<{ id: string; sort_order: number }>,
+  ): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const byId = new Map(updates.map((u) => [u.id, u.sort_order]));
+    const now = new Date().toISOString();
+    await this.save(userId, {
+      ...ds,
+      dayActivities: ds.dayActivities.map((a) =>
+        byId.has(a.id)
+          ? { ...a, sort_order: byId.get(a.id)!, revision: a.revision + 1, updated_at: now }
+          : a,
+      ),
+    });
   }
 }

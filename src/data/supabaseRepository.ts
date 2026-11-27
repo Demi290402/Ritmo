@@ -1,7 +1,17 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { addDays } from '../domain/dates';
+import { DEFAULT_DAY_CATEGORIES } from '../domain/day';
+import { normalizeExerciseName } from '../domain/workouts';
 import type {
+  BodyMeasurement,
+  BodyPhoto,
+  CardioLog,
+  CardioSegment,
+  DayActivity,
+  DayTemplate,
+  DayTemplateBlock,
   DocumentRecord,
+  Exercise,
   Food,
   ImportJobRecord,
   MealLog,
@@ -20,22 +30,38 @@ import type {
   Unit,
   UserDataset,
   WaterEvent,
+  WorkoutSession,
+  WorkoutSet,
+  WorkoutTemplate,
+  WorkoutTemplateExercise,
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import { generateUuid, readCachedDataset, writeCachedDataset } from '../offline/idbStore';
 import {
   createEmptyUserDataset,
+  DEFAULT_REMINDER_PREFERENCES,
+  type AddExtraWorkoutSetInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
+  type LogBodyMeasurementInput,
+  type LogCardioInput,
   type LogMealInput,
   type RecordPurchaseInput,
   type RitmoRepository,
   type SaveMonthlyBudgetInput,
   type SaveTargetInput,
+  type StartWorkoutSessionInput,
   type UpdateMealLogPatch,
   type UpdatePurchaseInput,
+  type UpdateWorkoutSessionPatch,
+  type UpdateWorkoutSetPatch,
+  type UploadBodyPhotoInput,
+  type UpsertDayActivityInput,
+  type UpsertDayTemplateInput,
+  type UpsertExerciseInput,
   type UpsertFoodInput,
   type UpsertRecipeInput,
+  type UpsertWorkoutTemplateInput,
 } from './repository';
 
 function toNum(v: unknown): number {
@@ -124,8 +150,24 @@ export class SupabaseRepository implements RitmoRepository {
           .order('created_at', { ascending: false }),
       ]);
 
-      // Query M2 tolleranti nel caso in cui le migrazioni 0004/0005 non siano ancora state applicate sul DB remoto
-      const [storesRes, purchasesRes, purchaseItemsRes, pantryRes, budgetsRes] = await Promise.all([
+      // Query M2/M3 tolleranti nel caso in cui le migrazioni 0004–0007 non siano ancora state applicate sul DB remoto
+      const [
+        storesRes,
+        purchasesRes,
+        purchaseItemsRes,
+        pantryRes,
+        budgetsRes,
+        exercisesRes,
+        workoutTemplatesRes,
+        workoutTemplateExercisesRes,
+        workoutSessionsRes,
+        workoutSetsRes,
+        cardioLogsRes,
+        bodyMeasurementsRes,
+        bodyPhotosRes,
+        dayTemplatesRes,
+        dayActivitiesRes,
+      ] = await Promise.all([
         this.client.from('stores').select('*').eq('user_id', userId).order('name'),
         this.client
           .from('purchases')
@@ -149,6 +191,48 @@ export class SupabaseRepository implements RitmoRepository {
           .select('*')
           .eq('user_id', userId)
           .order('month_key', { ascending: false }),
+        this.client.from('exercises').select('*').eq('user_id', userId).order('name'),
+        this.client.from('workout_templates').select('*').eq('user_id', userId).order('name'),
+        this.client
+          .from('workout_template_exercises')
+          .select('*')
+          .eq('user_id', userId)
+          .order('sort_order'),
+        this.client
+          .from('workout_sessions')
+          .select('*')
+          .eq('user_id', userId)
+          .order('session_date', { ascending: false })
+          .order('started_at', { ascending: false }),
+        this.client
+          .from('workout_sets')
+          .select('*')
+          .eq('user_id', userId)
+          .order('exercise_order')
+          .order('set_number'),
+        this.client
+          .from('cardio_logs')
+          .select('*')
+          .eq('user_id', userId)
+          .order('log_date', { ascending: false }),
+        this.client
+          .from('body_measurements')
+          .select('*')
+          .eq('user_id', userId)
+          .order('measure_date', { ascending: false })
+          .order('measured_at', { ascending: false }),
+        this.client
+          .from('body_photos')
+          .select('*')
+          .eq('user_id', userId)
+          .order('photo_date', { ascending: false }),
+        this.client.from('day_templates').select('*').eq('user_id', userId).order('name'),
+        this.client
+          .from('day_activities')
+          .select('*')
+          .eq('user_id', userId)
+          .order('sort_order', { ascending: true })
+          .order('created_at', { ascending: true }),
       ]);
 
       const firstError = [
@@ -169,18 +253,28 @@ export class SupabaseRepository implements RitmoRepository {
         throw firstError;
       }
 
-      const m2Missing = (err: { code?: string } | null) =>
+      const tableMissing = (err: { code?: string } | null) =>
         Boolean(err && (err.code === 'PGRST205' || err.code === '42P01'));
 
-      for (const m2Err of [
+      for (const optErr of [
         storesRes.error,
         purchasesRes.error,
         purchaseItemsRes.error,
         pantryRes.error,
         budgetsRes.error,
+        exercisesRes.error,
+        workoutTemplatesRes.error,
+        workoutTemplateExercisesRes.error,
+        workoutSessionsRes.error,
+        workoutSetsRes.error,
+        cardioLogsRes.error,
+        bodyMeasurementsRes.error,
+        bodyPhotosRes.error,
+        dayTemplatesRes.error,
+        dayActivitiesRes.error,
       ]) {
-        if (m2Err && !m2Missing(m2Err)) {
-          throw m2Err;
+        if (optErr && !tableMissing(optErr)) {
+          throw optErr;
         }
       }
 
@@ -198,7 +292,16 @@ export class SupabaseRepository implements RitmoRepository {
       }
 
       const dataset: UserDataset = {
-        profile,
+        profile: {
+          ...profile,
+          reminder_preferences_json:
+            profile.reminder_preferences_json ?? { ...DEFAULT_REMINDER_PREFERENCES },
+          custom_day_categories_json:
+            Array.isArray(profile.custom_day_categories_json) &&
+            profile.custom_day_categories_json.length > 0
+              ? profile.custom_day_categories_json
+              : [...DEFAULT_DAY_CATEGORIES],
+        },
         targets: ((targetsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
           ...(r as unknown as NutritionTarget),
           kcal: toNumOrNull(r.kcal),
@@ -278,6 +381,56 @@ export class SupabaseRepository implements RitmoRepository {
           limit_eur: toNum(r.limit_eur),
           warning_threshold_pct: toNum(r.warning_threshold_pct || 80),
         })),
+        exercises: (exercisesRes.data ?? []) as Exercise[],
+        workoutTemplates: (workoutTemplatesRes.data ?? []) as WorkoutTemplate[],
+        workoutTemplateExercises: (
+          (workoutTemplateExercisesRes.data ?? []) as Array<Record<string, unknown>>
+        ).map((r) => ({
+          ...(r as unknown as WorkoutTemplateExercise),
+          initial_load_kg: toNumOrNull(r.initial_load_kg),
+        })),
+        workoutSessions: (workoutSessionsRes.data ?? []) as WorkoutSession[],
+        workoutSets: ((workoutSetsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as WorkoutSet),
+          reps: toNumOrNull(r.reps),
+          load_kg: toNumOrNull(r.load_kg),
+        })),
+        cardioLogs: ((cardioLogsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as CardioLog),
+          distance_km: toNum(r.distance_km),
+          duration_seconds: toNum(r.duration_seconds),
+          segments_json: Array.isArray(r.segments_json) ? (r.segments_json as CardioSegment[]) : [],
+        })),
+        bodyMeasurements: (
+          (bodyMeasurementsRes.data ?? []) as Array<Record<string, unknown>>
+        ).map((r) => ({
+          ...(r as unknown as BodyMeasurement),
+          weight_kg: toNumOrNull(r.weight_kg),
+          body_fat_pct: toNumOrNull(r.body_fat_pct),
+          measured_fat_mass_kg: toNumOrNull(r.measured_fat_mass_kg),
+          measured_fat_free_mass_kg: toNumOrNull(r.measured_fat_free_mass_kg),
+          skeletal_muscle_mass_kg: toNumOrNull(r.skeletal_muscle_mass_kg),
+          bmr_kcal: toNumOrNull(r.bmr_kcal),
+          visceral_level: toNumOrNull(r.visceral_level),
+          waist_cm: toNumOrNull(r.waist_cm),
+          neck_cm: toNumOrNull(r.neck_cm),
+          chest_cm: toNumOrNull(r.chest_cm),
+          hips_cm: toNumOrNull(r.hips_cm),
+          arm_left_relaxed_cm: toNumOrNull(r.arm_left_relaxed_cm),
+          arm_right_relaxed_cm: toNumOrNull(r.arm_right_relaxed_cm),
+          arm_left_flexed_cm: toNumOrNull(r.arm_left_flexed_cm),
+          arm_right_flexed_cm: toNumOrNull(r.arm_right_flexed_cm),
+          thigh_left_cm: toNumOrNull(r.thigh_left_cm),
+          thigh_right_cm: toNumOrNull(r.thigh_right_cm),
+          calf_left_cm: toNumOrNull(r.calf_left_cm),
+          calf_right_cm: toNumOrNull(r.calf_right_cm),
+        })),
+        bodyPhotos: (bodyPhotosRes.data ?? []) as BodyPhoto[],
+        dayTemplates: ((dayTemplatesRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+          ...(r as unknown as DayTemplate),
+          blocks_json: Array.isArray(r.blocks_json) ? (r.blocks_json as DayTemplateBlock[]) : [],
+        })),
+        dayActivities: (dayActivitiesRes.data ?? []) as DayActivity[],
         lastSyncedAt: new Date().toISOString(),
       };
 
@@ -304,6 +457,8 @@ export class SupabaseRepository implements RitmoRepository {
         | 'descriptive_goal'
         | 'theme_preference'
         | 'onboarding_completed_at'
+        | 'reminder_preferences_json'
+        | 'custom_day_categories_json'
       >
     >,
   ): Promise<Profile> {
@@ -1056,5 +1211,581 @@ export class SupabaseRepository implements RitmoRepository {
     }
 
     return { updatedMealsCount: updatedCount };
+  }
+
+  // ===========================================================================
+  // M3: ALLENAMENTO, CORPO E GIORNATA SU SUPABASE POSTGRES + STORAGE PRIVATO
+  // ===========================================================================
+
+  async upsertExercise(userId: string, input: UpsertExerciseInput): Promise<Exercise> {
+    const norm = normalizeExerciseName(input.name);
+    const { data, error } = await this.client
+      .from('exercises')
+      .upsert(
+        {
+          ...(input.id ? { id: input.id } : {}),
+          user_id: userId,
+          name: input.name.trim(),
+          normalized_name: norm,
+          muscle_group: input.muscle_group.trim() || 'Generale',
+          load_type: input.load_type,
+          notes: input.notes ?? null,
+        },
+        { onConflict: 'user_id,normalized_name' },
+      )
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as Exercise;
+  }
+
+  async upsertWorkoutTemplate(
+    userId: string,
+    input: UpsertWorkoutTemplateInput,
+  ): Promise<{ template: WorkoutTemplate; exercises: WorkoutTemplateExercise[] }> {
+    const resolvedExIds: string[] = [];
+    for (const item of input.exercises) {
+      if (item.exercise_id) {
+        resolvedExIds.push(item.exercise_id);
+      } else {
+        const savedEx = await this.upsertExercise(userId, {
+          name: item.exercise_name,
+          muscle_group: item.muscle_group || 'Generale',
+          load_type: item.load_type,
+        });
+        resolvedExIds.push(savedEx.id);
+      }
+    }
+
+    let template: WorkoutTemplate;
+    if (input.id) {
+      const { data, error } = await this.client
+        .from('workout_templates')
+        .update({
+          name: input.name.trim(),
+          weekdays: [...new Set(input.weekdays)].filter((d) => d >= 0 && d <= 6).sort(),
+          estimated_minutes: input.estimated_minutes,
+          notes: input.notes ?? null,
+          is_active: input.is_active ?? true,
+        })
+        .eq('id', input.id)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+      if (error) throw error;
+      template = data as WorkoutTemplate;
+      await this.client
+        .from('workout_template_exercises')
+        .delete()
+        .eq('template_id', template.id)
+        .eq('user_id', userId);
+    } else {
+      const { data, error } = await this.client
+        .from('workout_templates')
+        .insert({
+          user_id: userId,
+          name: input.name.trim(),
+          weekdays: [...new Set(input.weekdays)].filter((d) => d >= 0 && d <= 6).sort(),
+          estimated_minutes: input.estimated_minutes,
+          notes: input.notes ?? null,
+          is_active: input.is_active ?? true,
+        })
+        .select('*')
+        .single();
+      if (error) throw error;
+      template = data as WorkoutTemplate;
+    }
+
+    const rows = input.exercises.map((item, idx) => ({
+      user_id: userId,
+      template_id: template.id,
+      exercise_id: resolvedExIds[idx],
+      sort_order: item.sort_order ?? idx,
+      target_sets: Math.max(1, Math.round(item.target_sets)),
+      rep_range_min: Math.max(1, Math.round(item.rep_range_min)),
+      rep_range_max: Math.max(Math.round(item.rep_range_min), Math.round(item.rep_range_max)),
+      initial_load_kg: item.initial_load_kg,
+      load_type: item.load_type,
+      rest_seconds: Math.max(0, Math.round(item.rest_seconds)),
+      notes: item.notes ?? null,
+    }));
+
+    const { data: savedRows, error: exErr } =
+      rows.length > 0
+        ? await this.client.from('workout_template_exercises').insert(rows).select('*')
+        : { data: [], error: null };
+    if (exErr) throw exErr;
+    return {
+      template,
+      exercises: ((savedRows ?? []) as Array<Record<string, unknown>>).map((r) => ({
+        ...(r as unknown as WorkoutTemplateExercise),
+        initial_load_kg: toNumOrNull(r.initial_load_kg),
+      })),
+    };
+  }
+
+  async deleteWorkoutTemplate(userId: string, templateId: string): Promise<void> {
+    const { error } = await this.client
+      .from('workout_templates')
+      .delete()
+      .eq('id', templateId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async startWorkoutSession(
+    userId: string,
+    mutationId: string,
+    input: StartWorkoutSessionInput,
+  ): Promise<{ session: WorkoutSession; sets: WorkoutSet[]; deduplicated: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_start_workout_session', {
+      p_mutation_id: mutationId,
+      p_payload: {
+        template_id: input.template_id,
+        template_name_snapshot: input.template_name_snapshot,
+        session_date: input.session_date,
+        notes: input.notes ?? null,
+        sets: input.sets,
+      },
+    });
+    if (error) throw error;
+    const res = data as { session_id: string; deduplicated: boolean };
+    const [sessRes, setsRes] = await Promise.all([
+      this.client
+        .from('workout_sessions')
+        .select('*')
+        .eq('id', res.session_id)
+        .eq('user_id', userId)
+        .single(),
+      this.client
+        .from('workout_sets')
+        .select('*')
+        .eq('session_id', res.session_id)
+        .eq('user_id', userId)
+        .order('exercise_order')
+        .order('set_number'),
+    ]);
+    if (sessRes.error) throw sessRes.error;
+    return {
+      session: sessRes.data as WorkoutSession,
+      sets: ((setsRes.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+        ...(r as unknown as WorkoutSet),
+        reps: toNumOrNull(r.reps),
+        load_kg: toNumOrNull(r.load_kg),
+      })),
+      deduplicated: Boolean(res.deduplicated),
+    };
+  }
+
+  async updateWorkoutSession(
+    userId: string,
+    sessionId: string,
+    patch: UpdateWorkoutSessionPatch,
+  ): Promise<WorkoutSession> {
+    const { data, error } = await this.client
+      .from('workout_sessions')
+      .update(patch)
+      .eq('id', sessionId)
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as WorkoutSession;
+  }
+
+  async updateWorkoutSet(
+    userId: string,
+    setId: string,
+    patch: UpdateWorkoutSetPatch,
+  ): Promise<WorkoutSet> {
+    const { data, error } = await this.client
+      .from('workout_sets')
+      .update(patch)
+      .eq('id', setId)
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    const r = data as Record<string, unknown>;
+    return {
+      ...(r as unknown as WorkoutSet),
+      reps: toNumOrNull(r.reps),
+      load_kg: toNumOrNull(r.load_kg),
+    };
+  }
+
+  async addExtraWorkoutSet(userId: string, input: AddExtraWorkoutSetInput): Promise<WorkoutSet> {
+    const { data, error } = await this.client
+      .from('workout_sets')
+      .insert({
+        user_id: userId,
+        session_id: input.session_id,
+        exercise_id: input.exercise_id,
+        exercise_name_snapshot: input.exercise_name_snapshot,
+        exercise_order: input.exercise_order,
+        set_number: input.set_number,
+        target_reps_label: input.target_reps_label,
+        load_type: input.load_type,
+        reps: input.reps,
+        load_kg: input.load_kg,
+        confirmed: false,
+        rest_seconds: input.rest_seconds,
+        is_extra_set: true,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    const r = data as Record<string, unknown>;
+    return {
+      ...(r as unknown as WorkoutSet),
+      reps: toNumOrNull(r.reps),
+      load_kg: toNumOrNull(r.load_kg),
+    };
+  }
+
+  async deleteWorkoutSet(userId: string, setId: string): Promise<void> {
+    const { error } = await this.client
+      .from('workout_sets')
+      .delete()
+      .eq('id', setId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async deleteWorkoutSession(userId: string, sessionId: string): Promise<void> {
+    const { error } = await this.client
+      .from('workout_sessions')
+      .delete()
+      .eq('id', sessionId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async logCardio(
+    userId: string,
+    mutationId: string,
+    input: LogCardioInput,
+  ): Promise<{ log: CardioLog; deduplicated: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_log_cardio', {
+      p_mutation_id: mutationId,
+      p_payload: {
+        log_date: input.log_date,
+        activity_type: input.activity_type,
+        distance_km: input.distance_km,
+        duration_seconds: Math.round(input.duration_seconds),
+        segments_json: input.segments_json ?? [],
+        rpe_1_10: input.rpe_1_10 ?? null,
+        notes: input.notes ?? null,
+      },
+    });
+    if (error) throw error;
+    const res = data as { cardio_log_id: string; deduplicated: boolean };
+    const { data: row, error: fErr } = await this.client
+      .from('cardio_logs')
+      .select('*')
+      .eq('id', res.cardio_log_id)
+      .eq('user_id', userId)
+      .single();
+    if (fErr) throw fErr;
+    return {
+      log: {
+        ...(row as CardioLog),
+        distance_km: toNum(row.distance_km),
+        duration_seconds: toNum(row.duration_seconds),
+        segments_json: Array.isArray(row.segments_json) ? (row.segments_json as CardioSegment[]) : [],
+      },
+      deduplicated: Boolean(res.deduplicated),
+    };
+  }
+
+  async deleteCardioLog(userId: string, logId: string): Promise<void> {
+    const { error } = await this.client
+      .from('cardio_logs')
+      .delete()
+      .eq('id', logId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async logBodyMeasurement(
+    userId: string,
+    mutationId: string,
+    input: LogBodyMeasurementInput,
+  ): Promise<{ measurement: BodyMeasurement; deduplicated: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_log_body_measurement', {
+      p_mutation_id: mutationId,
+      p_payload: input,
+    });
+    if (error) throw error;
+    const res = data as { body_measurement_id: string; deduplicated: boolean };
+    const { data: row, error: fErr } = await this.client
+      .from('body_measurements')
+      .select('*')
+      .eq('id', res.body_measurement_id)
+      .eq('user_id', userId)
+      .single();
+    if (fErr) throw fErr;
+    return {
+      measurement: row as BodyMeasurement,
+      deduplicated: Boolean(res.deduplicated),
+    };
+  }
+
+  async updateBodyMeasurement(
+    userId: string,
+    measurementId: string,
+    input: Partial<LogBodyMeasurementInput>,
+  ): Promise<BodyMeasurement> {
+    const { data, error } = await this.client
+      .from('body_measurements')
+      .update(input)
+      .eq('id', measurementId)
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as BodyMeasurement;
+  }
+
+  async deleteBodyMeasurement(userId: string, measurementId: string): Promise<void> {
+    const { error } = await this.client
+      .from('body_measurements')
+      .delete()
+      .eq('id', measurementId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async uploadBodyPhoto(userId: string, input: UploadBodyPhotoInput): Promise<BodyPhoto> {
+    const photoId = generateUuid();
+    const ext = input.file_name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const storagePath = `${userId}/body/${photoId}.${ext}`;
+
+    const { error: upErr } = await this.client.storage
+      .from('ritmo-media')
+      .upload(storagePath, input.file, {
+        contentType: input.mime_type,
+        upsert: false,
+      });
+    if (upErr) throw upErr;
+
+    const { data, error } = await this.client
+      .from('body_photos')
+      .insert({
+        id: photoId,
+        user_id: userId,
+        photo_date: input.photo_date,
+        pose_label: input.pose_label,
+        storage_path: storagePath,
+        mime_type: input.mime_type,
+        size_bytes: input.file.size,
+        measurement_id: input.measurement_id ?? null,
+        notes: input.notes ?? null,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as BodyPhoto;
+  }
+
+  async getBodyPhotoUrl(userId: string, storagePath: string): Promise<string | null> {
+    if (!storagePath.startsWith(`${userId}/`)) return null;
+    const { data, error } = await this.client.storage
+      .from('ritmo-media')
+      .createSignedUrl(storagePath, 300); // URL firmato breve (5 minuti)
+    if (error || !data?.signedUrl) return null;
+    return data.signedUrl;
+  }
+
+  async deleteBodyPhoto(userId: string, photoId: string): Promise<void> {
+    const { data: existing } = await this.client
+      .from('body_photos')
+      .select('storage_path')
+      .eq('id', photoId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    const { error } = await this.client
+      .from('body_photos')
+      .delete()
+      .eq('id', photoId)
+      .eq('user_id', userId);
+    if (error) throw error;
+
+    if (existing?.storage_path) {
+      await this.client.storage.from('ritmo-media').remove([existing.storage_path]);
+    }
+  }
+
+  async upsertDayTemplate(userId: string, input: UpsertDayTemplateInput): Promise<DayTemplate> {
+    if (input.id) {
+      const { data, error } = await this.client
+        .from('day_templates')
+        .update({
+          name: input.name.trim(),
+          template_kind: input.template_kind,
+          blocks_json: input.blocks_json,
+          notes: input.notes ?? null,
+        })
+        .eq('id', input.id)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+      if (error) throw error;
+      return data as DayTemplate;
+    }
+    const { data, error } = await this.client
+      .from('day_templates')
+      .insert({
+        user_id: userId,
+        name: input.name.trim(),
+        template_kind: input.template_kind,
+        blocks_json: input.blocks_json,
+        notes: input.notes ?? null,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as DayTemplate;
+  }
+
+  async deleteDayTemplate(userId: string, templateId: string): Promise<void> {
+    const { error } = await this.client
+      .from('day_templates')
+      .delete()
+      .eq('id', templateId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async applyDayTemplate(
+    userId: string,
+    dateIso: string,
+    blocks: DayTemplateBlock[],
+  ): Promise<DayActivity[]> {
+    const tempToRealId = new Map<string, string>();
+    for (const b of blocks) {
+      tempToRealId.set(b.temp_id, generateUuid());
+    }
+    const parentFirst = [...blocks].sort((a, b) => (a.parent_temp_id ? 1 : 0) - (b.parent_temp_id ? 1 : 0));
+    const inserted: DayActivity[] = [];
+    for (let idx = 0; idx < parentFirst.length; idx++) {
+      const b = parentFirst[idx];
+      const { data, error } = await this.client
+        .from('day_activities')
+        .insert({
+          id: tempToRealId.get(b.temp_id)!,
+          user_id: userId,
+          activity_date: dateIso,
+          title: b.title,
+          category: b.category,
+          time_bucket: b.time_bucket,
+          start_time: b.start_time,
+          duration_minutes: b.duration_minutes,
+          is_fixed: b.is_fixed,
+          parent_activity_id: b.parent_temp_id ? (tempToRealId.get(b.parent_temp_id) ?? null) : null,
+          is_priority: false,
+          status: 'todo',
+          sort_order: idx,
+          notes: b.notes ?? null,
+        })
+        .select('*')
+        .single();
+      if (error) throw error;
+      inserted.push(data as DayActivity);
+    }
+    return inserted;
+  }
+
+  async upsertDayActivity(userId: string, input: UpsertDayActivityInput): Promise<DayActivity> {
+    if (input.id) {
+      const { data, error } = await this.client
+        .from('day_activities')
+        .update({
+          activity_date: input.activity_date,
+          title: input.title.trim(),
+          category: input.category,
+          time_bucket: input.time_bucket,
+          start_time: input.start_time ?? null,
+          duration_minutes: input.duration_minutes ?? null,
+          is_fixed: input.is_fixed ?? false,
+          parent_activity_id: input.parent_activity_id ?? null,
+          is_priority: input.is_priority ?? false,
+          priority_rank: input.is_priority ? (input.priority_rank ?? 1) : null,
+          status: input.status ?? 'todo',
+          completed_at: input.status === 'done' ? (input.completed_at ?? new Date().toISOString()) : null,
+          sort_order: input.sort_order ?? 0,
+          recurrence_rule: input.recurrence_rule ?? null,
+          notes: input.notes ?? null,
+        })
+        .eq('id', input.id)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+      if (error) throw error;
+      return data as DayActivity;
+    }
+
+    const { data, error } = await this.client
+      .from('day_activities')
+      .insert({
+        user_id: userId,
+        activity_date: input.activity_date,
+        title: input.title.trim(),
+        category: input.category || 'Personale',
+        time_bucket: input.time_bucket,
+        start_time: input.start_time ?? null,
+        duration_minutes: input.duration_minutes ?? null,
+        is_fixed: input.is_fixed ?? false,
+        parent_activity_id: input.parent_activity_id ?? null,
+        is_priority: input.is_priority ?? false,
+        priority_rank: input.is_priority ? (input.priority_rank ?? 1) : null,
+        status: input.status ?? 'todo',
+        completed_at: input.status === 'done' ? new Date().toISOString() : null,
+        sort_order: input.sort_order ?? 0,
+        recurrence_rule: input.recurrence_rule ?? null,
+        notes: input.notes ?? null,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as DayActivity;
+  }
+
+  async deleteDayActivity(userId: string, activityId: string): Promise<void> {
+    const { error } = await this.client
+      .from('day_activities')
+      .delete()
+      .eq('id', activityId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async setDayActivityPriority(
+    _userId: string,
+    activityId: string,
+    isPriority: boolean,
+    replaceActivityId: string | null = null,
+  ): Promise<void> {
+    const { error } = await this.client.rpc('ritmo_set_day_priority', {
+      p_activity_id: activityId,
+      p_is_priority: isPriority,
+      p_replace_activity_id: replaceActivityId,
+    });
+    if (error) throw error;
+  }
+
+  async reorderDayActivities(
+    userId: string,
+    updates: Array<{ id: string; sort_order: number }>,
+  ): Promise<void> {
+    for (const u of updates) {
+      const { error } = await this.client
+        .from('day_activities')
+        .update({ sort_order: u.sort_order })
+        .eq('id', u.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+    }
   }
 }

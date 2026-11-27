@@ -5,14 +5,12 @@ import { AppShell } from './app/AppShell';
 import { LoginPage } from './features/auth/LoginPage';
 import { TodayPage } from './features/today/TodayPage';
 import { NutritionPage } from './features/nutrition/NutritionPage';
+import { WorkoutsPage } from './features/workouts/WorkoutsPage';
+import { BodyPage } from './features/body/BodyPage';
+import { DayPage } from './features/day/DayPage';
 import { DocumentsPage } from './features/documents/DocumentsPage';
 import { ProfilePage } from './features/profile/ProfilePage';
-import {
-  BodyPage,
-  DayPage,
-  FriendsPage,
-  WorkoutsPage,
-} from './features/placeholders/MilestonePages';
+import { FriendsPage } from './features/placeholders/MilestonePages';
 
 function AppRoutes() {
   const { user, authLoading } = useApp();

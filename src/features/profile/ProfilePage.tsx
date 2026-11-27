@@ -1,9 +1,27 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { AlertTriangle, LogOut, Moon, Shield, Sun, Monitor, Trash2, Users } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bell,
+  Download,
+  History,
+  LogOut,
+  Monitor,
+  Moon,
+  Plus,
+  Shield,
+  Sun,
+  Tag,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
 import { LOCAL_SANDBOX_ACCOUNTS, useApp } from '../../app/AppContext';
-import { checkTargetCoherence } from '../../domain/nutrition';
+import { DEFAULT_REMINDER_PREFERENCES } from '../../data/repository';
+import { DEFAULT_DAY_CATEGORIES } from '../../domain/day';
 import { formatItalianShortDate } from '../../domain/format-date-helper';
-import type { ThemePreference } from '../../domain/types';
+import { formatNumber } from '../../domain/format';
+import { checkTargetCoherence } from '../../domain/nutrition';
+import type { ReminderPreferences, ThemePreference } from '../../domain/types';
 
 export function ProfilePage() {
   const {
@@ -37,8 +55,24 @@ export function ProfilePage() {
   const [fibre, setFibre] = useState('');
   const [waterMl, setWaterMl] = useState('');
   const [validFrom, setValidFrom] = useState(todayIso);
+
+  // Categorie personalizzate Giornata
+  const [dayCategories, setDayCategories] = useState<string[]>([...DEFAULT_DAY_CATEGORIES]);
+  const [newCategory, setNewCategory] = useState('');
+
+  // Preferenze promemoria (salvate nel profilo; invio push server ad app chiusa in M5)
+  const [reminders, setReminders] = useState<ReminderPreferences>({
+    ...DEFAULT_REMINDER_PREFERENCES,
+  });
+
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingTarget, setSavingTarget] = useState(false);
+  const [savingReminders, setSavingReminders] = useState(false);
+
+  const browserNotificationStatus =
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported';
 
   useEffect(() => {
     if (!dataset) return;
@@ -48,6 +82,20 @@ export function ProfilePage() {
     setBirthYear(dataset.profile.birth_year !== null ? String(dataset.profile.birth_year) : '');
     setActivityLevel(dataset.profile.activity_level ?? '');
     setDescriptiveGoal(dataset.profile.descriptive_goal ?? '');
+    setDayCategories(
+      Array.isArray(dataset.profile.custom_day_categories_json) &&
+        dataset.profile.custom_day_categories_json.length > 0
+        ? dataset.profile.custom_day_categories_json
+        : [...DEFAULT_DAY_CATEGORIES],
+    );
+    setReminders({
+      ...DEFAULT_REMINDER_PREFERENCES,
+      ...(dataset.profile.reminder_preferences_json ?? {}),
+      meal_times: {
+        ...DEFAULT_REMINDER_PREFERENCES.meal_times,
+        ...(dataset.profile.reminder_preferences_json?.meal_times ?? {}),
+      },
+    });
   }, [dataset]);
 
   useEffect(() => {
@@ -75,6 +123,14 @@ export function ProfilePage() {
         fat_g: parseOpt(fat),
       }),
     [kcal, protein, carbs, fat],
+  );
+
+  const targetsHistory = useMemo(
+    () =>
+      [...(dataset?.targets ?? [])].sort(
+        (a, b) => b.valid_from.localeCompare(a.valid_from) || b.version - a.version,
+      ),
+    [dataset?.targets],
   );
 
   async function handleSaveProfile(e: FormEvent) {
@@ -114,12 +170,49 @@ export function ProfilePage() {
     }
   }
 
+  async function handleAddCategory(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = newCategory.trim();
+    if (!cleaned) return;
+    if (dayCategories.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
+      showToast('Questa categoria esiste già.', 'error');
+      return;
+    }
+    const next = [...dayCategories, cleaned];
+    setDayCategories(next);
+    setNewCategory('');
+    await updateProfile({ custom_day_categories_json: next });
+    showToast(`Categoria "${cleaned}" aggiunta per Giornata.`);
+  }
+
+  async function handleRemoveCategory(cat: string) {
+    if (dayCategories.length <= 1) {
+      showToast('Mantieni almeno una categoria.', 'error');
+      return;
+    }
+    const next = dayCategories.filter((c) => c !== cat);
+    setDayCategories(next);
+    await updateProfile({ custom_day_categories_json: next });
+    showToast(`Categoria "${cat}" rimossa.`);
+  }
+
+  async function handleSaveReminders(e: FormEvent) {
+    e.preventDefault();
+    setSavingReminders(true);
+    try {
+      await updateProfile({ reminder_preferences_json: reminders });
+      showToast('Orari e preferenze promemoria salvati nel profilo.');
+    } finally {
+      setSavingReminders(false);
+    }
+  }
+
   return (
     <div className="stack-md">
       <div className="stack-xs">
         <h1 className="page-title">Profilo e impostazioni</h1>
         <p className="subtitle">
-          Dati personali privati, obiettivi manuali versionati, tema e gestione della sessione.
+          Dati personali privati, obiettivi manuali versionati, categorie Giornata, preferenze promemoria, tema e sessione.
         </p>
       </div>
 
@@ -210,9 +303,9 @@ export function ProfilePage() {
         </div>
       </form>
 
-      {/* Target nutrizionali manuali */}
+      {/* Target nutrizionali manuali + storico versioni */}
       <form onSubmit={handleSaveTarget} className="card stack-sm">
-        <div className="row-between">
+        <div className="row-between" style={{ flexWrap: 'wrap' }}>
           <div>
             <h2 className="card-title">Obiettivi giornalieri manuali</h2>
             <p className="muted">
@@ -275,6 +368,200 @@ export function ProfilePage() {
             {savingTarget ? 'Salvataggio...' : 'Salva nuova versione obiettivi'}
           </button>
         </div>
+
+        {targetsHistory.length > 0 && (
+          <div className="stack-xs" style={{ marginTop: 8, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+            <div className="row" style={{ gap: 6 }}>
+              <History size={15} color="var(--text-muted)" />
+              <strong style={{ fontSize: '0.84rem' }}>Storico versioni obiettivi ({targetsHistory.length})</strong>
+            </div>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Ver.</th>
+                    <th>Valido dal</th>
+                    <th>Fonte</th>
+                    <th className="num-col">kcal</th>
+                    <th className="num-col">P / C / G</th>
+                    <th className="num-col">Acqua</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {targetsHistory.slice(0, 6).map((t) => (
+                    <tr key={t.id}>
+                      <td className="tnum">v{t.version}</td>
+                      <td className="tnum">{formatItalianShortDate(t.valid_from)}</td>
+                      <td>{t.source_kind === 'manual' ? 'Manuale' : t.source_kind === 'excel_guide' ? 'Guida Excel' : 'Guida PDF'}</td>
+                      <td className="num-col">{t.kcal !== null ? formatNumber(t.kcal, 0) : '—'}</td>
+                      <td className="num-col">
+                        {t.protein_g ?? '—'} / {t.carbohydrate_g ?? '—'} / {t.fat_g ?? '—'} g
+                      </td>
+                      <td className="num-col">{t.water_ml !== null ? `${t.water_ml} ml` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* Categorie personali Giornata */}
+      <section className="card stack-sm">
+        <div className="row" style={{ gap: 8 }}>
+          <Tag size={18} color="var(--forest)" />
+          <h2 className="card-title">Categorie personali (Giornata)</h2>
+        </div>
+        <div className="row-wrap" style={{ gap: 6 }}>
+          {dayCategories.map((cat) => (
+            <span key={cat} className="badge badge-forest" style={{ gap: 6 }}>
+              {cat}
+              <button
+                type="button"
+                aria-label={`Rimuovi categoria ${cat}`}
+                onClick={() => void handleRemoveCategory(cat)}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  color: 'inherit',
+                }}
+              >
+                <X size={13} />
+              </button>
+            </span>
+          ))}
+        </div>
+        <form onSubmit={handleAddCategory} className="row" style={{ gap: 8 }}>
+          <input
+            className="input"
+            aria-label="Nuova categoria Giornata"
+            placeholder="Es. Famiglia, Spesa, Lettura..."
+            value={newCategory}
+            onChange={(e) => setNewCategory(e.target.value)}
+          />
+          <button type="submit" className="btn btn-soft btn-sm">
+            <Plus size={15} /> Aggiungi
+          </button>
+        </form>
+      </section>
+
+      {/* Preferenze promemoria e stato dispositivi */}
+      <form onSubmit={handleSaveReminders} className="card stack-sm">
+        <div className="row-between" style={{ flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 8 }}>
+            <Bell size={18} color="var(--forest)" />
+            <h2 className="card-title">Promemoria e notifiche</h2>
+          </div>
+          <span className="badge badge-amber">Invio push server in M5</span>
+        </div>
+
+        <div className="callout">
+          Permesso browser su questo dispositivo:{' '}
+          <strong>
+            {browserNotificationStatus === 'granted'
+              ? 'Consentito'
+              : browserNotificationStatus === 'denied'
+                ? 'Negato dal browser'
+                : browserNotificationStatus === 'default'
+                  ? 'Non ancora richiesto'
+                  : 'Non supportato'}
+          </strong>
+          . Qui salvi i tuoi orari preferiti nel profilo; l&apos;attivazione Web Push reale ad app chiusa
+          (chiavi VAPID e scheduler server) verrà collegata in M5 senza simulazioni con timer di pagina.
+        </div>
+
+        <div className="stack-xs">
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.meals_enabled}
+              onChange={(e) => setReminders((r) => ({ ...r, meals_enabled: e.target.checked }))}
+            />
+            <span>Promemoria slot pasti (fuso {timezone})</span>
+          </label>
+          {reminders.meals_enabled && (
+            <div className="form-grid-3">
+              {(['colazione', 'pranzo', 'cena'] as const).map((slot) => (
+                <div key={slot} className="field">
+                  <label htmlFor={`rem-${slot}`}>{slot[0].toUpperCase() + slot.slice(1)}</label>
+                  <input
+                    id={`rem-${slot}`}
+                    type="time"
+                    className="input tnum"
+                    value={reminders.meal_times[slot] ?? '12:00'}
+                    onChange={(e) =>
+                      setReminders((r) => ({
+                        ...r,
+                        meal_times: { ...r.meal_times, [slot]: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.workout_enabled}
+              onChange={(e) => setReminders((r) => ({ ...r, workout_enabled: e.target.checked }))}
+            />
+            <span>Promemoria allenamento programmato</span>
+          </label>
+
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.water_enabled}
+              onChange={(e) => setReminders((r) => ({ ...r, water_enabled: e.target.checked }))}
+            />
+            <span>Promemoria acqua giornaliera ({reminders.water_times.join(', ')})</span>
+          </label>
+
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.sunday_summary_enabled}
+              onChange={(e) =>
+                setReminders((r) => ({ ...r, sunday_summary_enabled: e.target.checked }))
+              }
+            />
+            <span>Riepilogo settimanale domenicale ({reminders.sunday_summary_time})</span>
+          </label>
+
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.budget_alerts_enabled}
+              onChange={(e) =>
+                setReminders((r) => ({ ...r, budget_alerts_enabled: e.target.checked }))
+              }
+            />
+            <span>Avvisi informativi soglia budget mensile</span>
+          </label>
+
+          <label className="row" style={{ cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={reminders.discreet_lockscreen_text}
+              onChange={(e) =>
+                setReminders((r) => ({ ...r, discreet_lockscreen_text: e.target.checked }))
+              }
+            />
+            <span>Testo discreto sulla schermata di blocco (senza peso né dettagli alimentari)</span>
+          </label>
+        </div>
+
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={savingReminders}>
+            {savingReminders ? 'Salvataggio...' : 'Salva preferenze promemoria'}
+          </button>
+        </div>
       </form>
 
       {/* Tema */}
@@ -300,6 +587,22 @@ export function ProfilePage() {
             </button>
           ))}
         </div>
+      </section>
+
+      {/* Export, backup e inviti (stato trasparente M4/M5) */}
+      <section className="card stack-sm">
+        <div className="row-between">
+          <div className="row" style={{ gap: 8 }}>
+            <Download size={18} color="var(--forest)" />
+            <h2 className="card-title">Export, Backup JSON e Inviti</h2>
+          </div>
+          <span className="badge">M4 / M5</span>
+        </div>
+        <p className="muted">
+          Esportazione Excel protetta da formula-injection (E01), backup JSON versionato ripristinabile (E02–E03)
+          e cancellazione account server con riautenticazione (E04) saranno attivati in M5. Codice e link invito
+          amici con consenso esplicito arriveranno in M4.
+        </p>
       </section>
 
       {/* Archiviazione, isolamento utenti e logout */}
@@ -328,7 +631,7 @@ export function ProfilePage() {
               <strong>Prova isolamento multi-utente (P07)</strong>
             </div>
             <p className="muted">
-              Cambia account locale per verificare che Utente B non veda il piano, le ricette o il diario di Utente A.
+              Cambia account locale per verificare che Utente B non veda piano, allenamenti, misure, foto o attività di Utente A.
             </p>
             <div className="row-wrap">
               {LOCAL_SANDBOX_ACCOUNTS.map((acc) => (
@@ -372,7 +675,7 @@ export function ProfilePage() {
               onClick={() => {
                 if (
                   window.confirm(
-                    'Vuoi uscire e cancellare i dati locali di questo account di prova da IndexedDB?',
+                    'Vuoi uscire e cancellare i dati locali (incluse foto private) di questo account di prova da IndexedDB?',
                   )
                 ) {
                   void logout({ wipeLocalCache: true });

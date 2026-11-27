@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Activity,
   CalendarDays,
   Check,
   ChevronLeft,
@@ -11,6 +12,7 @@ import {
   FileSpreadsheet,
   Plus,
   Sparkles,
+  Star,
   Trash2,
   Utensils,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ import {
   emptyMacros,
 } from '../../domain/nutrition';
 import { computeActualSpending } from '../../domain/shopping';
+import { computeSessionSummary } from '../../domain/workouts';
 import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import { generateUuid } from '../../offline/idbStore';
 import type { PlannedMeal } from '../../domain/types';
@@ -50,6 +53,7 @@ export function TodayPage() {
     timezone,
     logMeal,
     deleteMealLog,
+    upsertDayActivity,
     showToast,
   } = useApp();
 
@@ -173,13 +177,48 @@ export function TodayPage() {
 
     const scopeEnd =
       weeklyScope === 'to_today' && dates[6] > todayIso ? todayIso : dates[6];
+    const effectiveEnd = scopeEnd >= dates[0] ? scopeEnd : dates[6];
     const weeklyPurchases = computeActualSpending({
       purchases: dataset?.purchases ?? [],
       purchaseItems: dataset?.purchaseItems ?? [],
       startDate: dates[0],
-      endDate: scopeEnd >= dates[0] ? scopeEnd : dates[6],
+      endDate: effectiveEnd,
       includeRestaurant: false,
     });
+
+    // Allenamenti e volume reale della settimana (M3)
+    const weekSessions = (dataset?.workoutSessions ?? []).filter(
+      (s) =>
+        s.session_date >= dates[0] &&
+        s.session_date <= effectiveEnd &&
+        (s.status === 'completed' || s.status === 'in_progress' || s.status === 'paused'),
+    );
+    const allSets = dataset?.workoutSets ?? [];
+    let weeklyVolumeKg = 0;
+    let completedWorkouts = 0;
+    for (const s of weekSessions) {
+      const sum = computeSessionSummary(s, allSets);
+      if (sum.confirmedSetsCount > 0) {
+        weeklyVolumeKg += sum.externalVolumeKg;
+        completedWorkouts += 1;
+      }
+    }
+
+    // Andamento peso reale nella settimana (mai zero se manca!)
+    const weekWeights = (dataset?.bodyMeasurements ?? [])
+      .filter(
+        (m) =>
+          m.weight_kg !== null &&
+          m.measure_date >= dates[0] &&
+          m.measure_date <= effectiveEnd,
+      )
+      .sort((a, b) => a.measure_date.localeCompare(b.measure_date));
+    const latestWeekWeight =
+      weekWeights.length > 0 ? weekWeights[weekWeights.length - 1].weight_kg : null;
+    const weightDeltaWeek =
+      weekWeights.length >= 2 && weekWeights[0].weight_kg !== null && latestWeekWeight !== null
+        ? Math.round((latestWeekWeight - weekWeights[0].weight_kg) * 100) / 100
+        : null;
 
     return {
       dates,
@@ -192,8 +231,45 @@ export function TodayPage() {
       plannedOnlyLoggedDays,
       loggedSum,
       weeklyPurchases,
+      completedWorkouts,
+      weeklyVolumeKg: Math.round(weeklyVolumeKg * 10) / 10,
+      latestWeekWeight,
+      weightDeltaWeek,
     };
   }, [weekMonday, weeklyScope, todayIso, dataset, activePlan, recipesById, ingredientsByRecipeId, foodsById]);
+
+  // Priorità del giorno da Giornata (max 3) e stato allenamento del giorno (M3)
+  const dayPriorities = useMemo(
+    () =>
+      (dataset?.dayActivities ?? [])
+        .filter((a) => a.activity_date === selectedDate && a.is_priority)
+        .sort((a, b) => (a.priority_rank ?? 99) - (b.priority_rank ?? 99) || a.sort_order - b.sort_order)
+        .slice(0, 3),
+    [dataset?.dayActivities, selectedDate],
+  );
+
+  const selectedWeekdayIdx = useMemo(() => {
+    const [y, m, d] = selectedDate.split('-').map(Number);
+    const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    return wd === 0 ? 6 : wd - 1;
+  }, [selectedDate]);
+
+  const todayWorkoutStatus = useMemo(() => {
+    const sessions = dataset?.workoutSessions ?? [];
+    const sets = dataset?.workoutSets ?? [];
+    const active = sessions.find((s) => s.status === 'in_progress' || s.status === 'paused') ?? null;
+    const doneToday = sessions.find((s) => s.session_date === selectedDate && s.status === 'completed') ?? null;
+    const scheduledTpl =
+      (dataset?.workoutTemplates ?? []).find(
+        (t) => t.is_active && t.weekdays.includes(selectedWeekdayIdx),
+      ) ?? null;
+    return {
+      active,
+      doneToday,
+      doneSummary: doneToday ? computeSessionSummary(doneToday, sets) : null,
+      scheduledTpl,
+    };
+  }, [dataset?.workoutSessions, dataset?.workoutSets, dataset?.workoutTemplates, selectedDate, selectedWeekdayIdx]);
 
   async function handleConfirmAsPlanned(pm: PlannedMeal) {
     if (loggingPlannedId === pm.id) return; // Guardia immediata doppio tap UI
@@ -323,6 +399,12 @@ export function TodayPage() {
         >
           <Plus size={15} /> Registra pasto
         </button>
+        <Link to="/corpo" className="chip">
+          <Activity size={15} /> Registra misura
+        </Link>
+        <Link to="/allenamento" className="chip">
+          <Dumbbell size={15} /> Allenamento
+        </Link>
         <Link to="/documenti" className="chip">
           <FileSpreadsheet size={15} /> Importa Excel
         </Link>
@@ -413,20 +495,33 @@ export function TodayPage() {
               </span>
             </div>
             <div className="kpi-box">
-              <span className="kpi-label">Pasti registrati</span>
-              <span className="kpi-value">{weeklyStats.loggedMealsCount}</span>
+              <span className="kpi-label">Allenamenti / Volume</span>
+              <span className="kpi-value" style={{ fontSize: '0.98rem' }}>
+                {weeklyStats.completedWorkouts} · {formatNumber(weeklyStats.weeklyVolumeKg, 0)} kg
+              </span>
+              <span className="muted" style={{ fontSize: '0.72rem' }}>
+                Pasti registrati: {weeklyStats.loggedMealsCount}
+              </span>
             </div>
             <div className="kpi-box">
               <span className="kpi-label">Acquisti reali / Peso</span>
               <span className="kpi-value" style={{ fontSize: '0.98rem' }}>
-                {formatEuro(weeklyStats.weeklyPurchases.groceryNetEur)} · —
+                {formatEuro(weeklyStats.weeklyPurchases.groceryNetEur)} ·{' '}
+                {weeklyStats.latestWeekWeight !== null
+                  ? `${formatNumber(weeklyStats.latestWeekWeight, 1)} kg`
+                  : '—'}
               </span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
                 {weeklyStats.weeklyPurchases.purchaseCount} acquisti
                 {weeklyStats.weeklyPurchases.restaurantEur > 0
                   ? ` (+ ${formatEuro(weeklyStats.weeklyPurchases.restaurantEur)} ristor.)`
                   : ''}{' '}
-                · Peso in M3
+                ·{' '}
+                {weeklyStats.latestWeekWeight !== null
+                  ? weeklyStats.weightDeltaWeek !== null
+                    ? `Δ ${weeklyStats.weightDeltaWeek >= 0 ? '+' : ''}${formatNumber(weeklyStats.weightDeltaWeek, 1)} kg`
+                    : '1 pesata nella sett.'
+                  : 'Nessun peso registrato'}
               </span>
             </div>
           </div>
@@ -780,27 +875,133 @@ export function TodayPage() {
           {/* Acqua condivisa con Giornata */}
           <WaterCard dateIso={selectedDate} />
 
-          {/* Sezioni collegate M3 (trasparenti, senza dati finti) */}
-          <section className="card stack-sm" aria-label="Allenamento e priorità">
+          {/* Allenamento del giorno (collegato a M3) */}
+          <section className="card stack-sm" aria-label="Allenamento del giorno">
             <div className="row-between">
               <div className="row" style={{ gap: 8 }}>
                 <Dumbbell size={18} color="var(--terracotta)" />
-                <h3 className="card-title">Allenamento &amp; Priorità</h3>
+                <h3 className="card-title">Allenamento</h3>
               </div>
-              <span className="badge badge-terracotta">In arrivo in M3</span>
+              <span
+                className={`badge ${
+                  todayWorkoutStatus.active
+                    ? 'badge-terracotta'
+                    : todayWorkoutStatus.doneToday
+                      ? 'badge-forest'
+                      : ''
+                }`}
+              >
+                {todayWorkoutStatus.active
+                  ? todayWorkoutStatus.active.status === 'paused'
+                    ? 'In pausa'
+                    : 'In corso'
+                  : todayWorkoutStatus.doneToday
+                    ? 'Completato'
+                    : todayWorkoutStatus.scheduledTpl
+                      ? 'Programmato'
+                      : 'Riposo / libero'}
+              </span>
             </div>
-            <p className="muted">
-              Schede, sessioni con timer recupero, fatica e fino a 3 priorità della giornata saranno collegati qui
-              nella milestone M3, condividendo lo stesso archivio utente.
-            </p>
-            <div className="row-wrap">
-              <Link to="/allenamento" className="btn btn-sm">
-                Vai ad Allenamento
-              </Link>
-              <Link to="/giornata" className="btn btn-sm">
-                Vai a Giornata
+
+            {todayWorkoutStatus.active ? (
+              <div className="stack-xs">
+                <strong>{todayWorkoutStatus.active.template_name_snapshot}</strong>
+                <p className="muted">Sessione salvata e riprendibile senza perdere le serie confermate.</p>
+                <Link to="/allenamento" className="btn btn-terracotta btn-sm">
+                  Riprendi sessione
+                </Link>
+              </div>
+            ) : todayWorkoutStatus.doneToday && todayWorkoutStatus.doneSummary ? (
+              <div className="stack-xs">
+                <strong>{todayWorkoutStatus.doneToday.template_name_snapshot}</strong>
+                <p className="muted tnum">
+                  {todayWorkoutStatus.doneSummary.confirmedSetsCount} serie confermate · Volume esterno{' '}
+                  {formatNumber(todayWorkoutStatus.doneSummary.externalVolumeKg, 1)} kg
+                  {todayWorkoutStatus.doneToday.rpe_1_10
+                    ? ` · RPE ${todayWorkoutStatus.doneToday.rpe_1_10}/10`
+                    : ''}
+                </p>
+                <Link to="/allenamento" className="btn btn-soft btn-sm">
+                  Vedi storico e progressi
+                </Link>
+              </div>
+            ) : todayWorkoutStatus.scheduledTpl ? (
+              <div className="stack-xs">
+                <strong>{todayWorkoutStatus.scheduledTpl.name}</strong>
+                <p className="muted">
+                  Scheda pianificata per oggi
+                  {todayWorkoutStatus.scheduledTpl.estimated_minutes
+                    ? ` (~${todayWorkoutStatus.scheduledTpl.estimated_minutes} min)`
+                    : ''}.
+                </p>
+                <Link to="/allenamento" className="btn btn-terracotta btn-sm">
+                  Inizia sessione
+                </Link>
+              </div>
+            ) : (
+              <div className="stack-xs">
+                <p className="muted">Nessuna scheda assegnata a questo giorno della settimana.</p>
+                <Link to="/allenamento" className="btn btn-sm">
+                  Apri Allenamento
+                </Link>
+              </div>
+            )}
+          </section>
+
+          {/* Priorità da Giornata (fino a 3, collegate in tempo reale) */}
+          <section className="card stack-sm" aria-label="Priorità della giornata">
+            <div className="row-between">
+              <div className="row" style={{ gap: 8 }}>
+                <Star size={18} color="var(--terracotta)" fill="var(--terracotta)" />
+                <h3 className="card-title">Priorità del giorno</h3>
+              </div>
+              <Link to="/giornata" className="btn btn-ghost btn-sm">
+                Gestisci
               </Link>
             </div>
+            {dayPriorities.length === 0 ? (
+              <p className="muted">
+                Nessuna priorità selezionata per il {formatItalianDayMonth(selectedDate)}. Puoi sceglierne
+                fino a 3 in <Link to="/giornata" style={{ fontWeight: 600 }}>Giornata</Link>.
+              </p>
+            ) : (
+              <div className="stack-xs">
+                {dayPriorities.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="card card-strong row-between"
+                    style={{ padding: '9px 12px', borderRadius: 12 }}
+                  >
+                    <div className="row" style={{ gap: 8 }}>
+                      <span className="badge badge-terracotta tnum">{idx + 1}</span>
+                      <span
+                        style={{
+                          fontWeight: 600,
+                          textDecoration: p.status === 'done' ? 'line-through' : 'none',
+                        }}
+                      >
+                        {p.title}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${p.status === 'done' ? 'btn-primary' : ''}`}
+                      aria-label={`Completa priorità ${p.title}`}
+                      onClick={() =>
+                        void upsertDayActivity({
+                          ...p,
+                          status: p.status === 'done' ? 'todo' : 'done',
+                          completed_at: p.status === 'done' ? null : new Date().toISOString(),
+                        })
+                      }
+                      style={{ minWidth: 34, minHeight: 34, padding: 0, borderRadius: 10 }}
+                    >
+                      <Check size={15} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         </div>
       </div>

@@ -31,7 +31,7 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
   it('Tutte le tabelle esposte in public.* hanno ENABLE e FORCE ROW LEVEL SECURITY + REVOKE da anon', () => {
     const tableMatches = Array.from(sql.matchAll(/create table if not exists public\.([a-z0-9_]+)/gi));
     const tables = tableMatches.map((m) => m[1]);
-    expect(tables.length).toBeGreaterThanOrEqual(18);
+    expect(tables.length).toBeGreaterThanOrEqual(28);
 
     for (const tbl of tables) {
       expect(sql).toMatch(new RegExp(`alter table public\\.${tbl} enable row level security;`, 'i'));
@@ -56,6 +56,12 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(sql).toMatch(/foreign key \(user_id, store_id\) references public\.stores\(user_id, id\)/i);
     expect(sql).toMatch(/foreign key \(user_id, purchase_id\) references public\.purchases\(user_id, id\)/i);
     expect(sql).toMatch(/foreign key \(user_id, purchase_item_id\) references public\.purchase_items\(user_id, id\)/i);
+    // M3 composite FKs
+    expect(sql).toMatch(/foreign key \(user_id, template_id\)[\s\S]*?references public\.workout_templates\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, exercise_id\)[\s\S]*?references public\.exercises\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, session_id\)[\s\S]*?references public\.workout_sessions\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, measurement_id\)[\s\S]*?references public\.body_measurements\(user_id, id\)/i);
+    expect(sql).toMatch(/foreign key \(user_id, parent_activity_id\)[\s\S]*?references public\.day_activities\(user_id, id\)/i);
   });
 
   it('I bucket Storage sono privati (public = false) e vincolati alla cartella {user_id}/ (P03)', () => {
@@ -68,6 +74,7 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     for (const file of [
       '202611270003_m1_rpc_transactions.sql',
       '202611270005_m2_rls_and_rpc.sql',
+      '202611270007_m3_rls_and_rpc.sql',
     ]) {
       const rpcFile = readFileSync(join(MIGRATIONS_DIR, file), 'utf-8');
       expect(rpcFile.toLowerCase()).not.toContain('security definer');
@@ -85,13 +92,20 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       resolve(ROOT, 'supabase/apply_m2_in_sql_editor.sql'),
       'utf-8',
     );
-    for (const chunk of [sql, combinedM1, combinedM2]) {
+    const combinedM3 = readFileSync(
+      resolve(ROOT, 'supabase/apply_m3_in_sql_editor.sql'),
+      'utf-8',
+    );
+    for (const chunk of [sql, combinedM1, combinedM2, combinedM3]) {
       expect(chunk).not.toMatch(/drop trigger if exists\s+on\b/i);
       expect(chunk).not.toMatch(/create trigger\s*\r?\n/i);
     }
     expect(combinedM1).toContain('drop trigger if exists trg_profiles_touch on public.profiles;');
     expect(combinedM2).toContain('drop trigger if exists trg_purchases_touch on public.purchases;');
     expect(combinedM2).toContain('drop trigger if exists trg_monthly_budgets_touch on public.monthly_budgets;');
+    expect(combinedM3).toContain('drop trigger if exists trg_workout_sessions_touch on public.workout_sessions;');
+    expect(combinedM3).toContain('drop trigger if exists trg_body_measurements_touch on public.body_measurements;');
+    expect(combinedM3).toContain('drop trigger if exists trg_day_activities_touch on public.day_activities;');
   });
 
   it('P06: nessuna secret key nel frontend o in .env.example e nessun riferimento a fixtures/private in src/ o public/', () => {

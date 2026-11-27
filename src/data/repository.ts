@@ -1,5 +1,20 @@
 import type {
+  BodyMeasurement,
+  BodyMeasurementSource,
+  BodyPhoto,
+  BodyPhotoPose,
+  CardioActivityType,
+  CardioLog,
+  CardioSegment,
+  DayActivity,
+  DayActivityStatus,
+  DayTemplate,
+  DayTemplateBlock,
+  DayTemplateKind,
+  DayTimeBucket,
   DocumentRecord,
+  Exercise,
+  ExerciseLoadType,
   Food,
   MealLog,
   MealLogItem,
@@ -19,12 +34,19 @@ import type {
   PurchaseKind,
   Recipe,
   RecipeIngredient,
+  ReminderPreferences,
   Unit,
   UserDataset,
   WaterEvent,
+  WorkoutSession,
+  WorkoutSessionStatus,
+  WorkoutSet,
+  WorkoutTemplate,
+  WorkoutTemplateExercise,
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import { DEFAULT_TIMEZONE } from '../domain/dates';
+import { DEFAULT_DAY_CATEGORIES } from '../domain/day';
 
 export interface ConfirmExcelImportOptions {
   weekStartDate: string; // YYYY-MM-DD (Lunedì scelto dall'utente)
@@ -206,6 +228,185 @@ export interface SaveMonthlyBudgetInput {
   notes?: string | null;
 }
 
+// M3 Inputs — Allenamento, Corpo, Giornata
+export interface UpsertExerciseInput {
+  id?: string;
+  name: string;
+  muscle_group: string;
+  load_type: ExerciseLoadType;
+  notes?: string | null;
+}
+
+export interface UpsertWorkoutTemplateExerciseInput {
+  exercise_id?: string;
+  exercise_name: string;
+  muscle_group?: string;
+  sort_order: number;
+  target_sets: number;
+  rep_range_min: number;
+  rep_range_max: number;
+  initial_load_kg: number | null;
+  load_type: ExerciseLoadType;
+  rest_seconds: number;
+  notes?: string | null;
+}
+
+export interface UpsertWorkoutTemplateInput {
+  id?: string;
+  name: string;
+  weekdays: number[];
+  estimated_minutes: number | null;
+  notes?: string | null;
+  is_active?: boolean;
+  exercises: UpsertWorkoutTemplateExerciseInput[];
+}
+
+export interface StartWorkoutSessionInput {
+  template_id: string | null;
+  template_name_snapshot: string;
+  session_date: string;
+  notes?: string | null;
+  sets: Array<{
+    exercise_id: string | null;
+    exercise_name_snapshot: string;
+    exercise_order: number;
+    set_number: number;
+    target_reps_label: string | null;
+    load_type: ExerciseLoadType;
+    reps: number | null;
+    load_kg: number | null;
+    rest_seconds: number;
+    notes?: string | null;
+  }>;
+}
+
+export interface UpdateWorkoutSessionPatch {
+  status?: WorkoutSessionStatus;
+  ended_at?: string | null;
+  rpe_1_10?: number | null;
+  rest_timer_end_at?: string | null;
+  rest_timer_duration_sec?: number | null;
+  rest_timer_paused_remaining_sec?: number | null;
+  notes?: string | null;
+}
+
+export interface UpdateWorkoutSetPatch {
+  reps?: number | null;
+  load_kg?: number | null;
+  confirmed?: boolean;
+  confirmed_at?: string | null;
+  rest_seconds?: number;
+  notes?: string | null;
+}
+
+export interface AddExtraWorkoutSetInput {
+  session_id: string;
+  exercise_id: string | null;
+  exercise_name_snapshot: string;
+  exercise_order: number;
+  set_number: number;
+  target_reps_label: string | null;
+  load_type: ExerciseLoadType;
+  reps: number | null;
+  load_kg: number | null;
+  rest_seconds: number;
+}
+
+export interface LogCardioInput {
+  log_date: string;
+  activity_type: CardioActivityType;
+  distance_km: number;
+  duration_seconds: number;
+  segments_json?: CardioSegment[];
+  rpe_1_10?: number | null;
+  notes?: string | null;
+}
+
+export interface LogBodyMeasurementInput {
+  measure_date: string;
+  measured_at?: string;
+  source_kind: BodyMeasurementSource;
+  device_name?: string | null;
+  conditions_note?: string | null;
+  weight_kg?: number | null;
+  body_fat_pct?: number | null;
+  measured_fat_mass_kg?: number | null;
+  measured_fat_free_mass_kg?: number | null;
+  skeletal_muscle_mass_kg?: number | null;
+  bmr_kcal?: number | null;
+  visceral_level?: number | null;
+  waist_cm?: number | null;
+  waist_site?: string | null;
+  neck_cm?: number | null;
+  chest_cm?: number | null;
+  hips_cm?: number | null;
+  arm_left_relaxed_cm?: number | null;
+  arm_right_relaxed_cm?: number | null;
+  arm_left_flexed_cm?: number | null;
+  arm_right_flexed_cm?: number | null;
+  thigh_left_cm?: number | null;
+  thigh_right_cm?: number | null;
+  calf_left_cm?: number | null;
+  calf_right_cm?: number | null;
+  notes?: string | null;
+}
+
+export interface UploadBodyPhotoInput {
+  photo_date: string;
+  pose_label: BodyPhotoPose;
+  file: Blob;
+  file_name: string;
+  mime_type: string;
+  measurement_id?: string | null;
+  notes?: string | null;
+}
+
+export interface UpsertDayTemplateInput {
+  id?: string;
+  name: string;
+  template_kind: DayTemplateKind;
+  blocks_json: DayTemplateBlock[];
+  notes?: string | null;
+}
+
+export interface UpsertDayActivityInput {
+  id?: string;
+  activity_date: string | null;
+  title: string;
+  category: string;
+  time_bucket: DayTimeBucket;
+  start_time?: string | null;
+  duration_minutes?: number | null;
+  is_fixed?: boolean;
+  parent_activity_id?: string | null;
+  is_priority?: boolean;
+  priority_rank?: number | null;
+  status?: DayActivityStatus;
+  completed_at?: string | null;
+  sort_order?: number;
+  recurrence_rule?: string | null;
+  notes?: string | null;
+}
+
+export const DEFAULT_REMINDER_PREFERENCES: ReminderPreferences = {
+  meals_enabled: false,
+  meal_times: {
+    colazione: '08:00',
+    spuntino: '11:00',
+    pranzo: '13:00',
+    merenda: '16:30',
+    cena: '20:00',
+  },
+  water_enabled: false,
+  water_times: ['10:30', '15:30', '18:30'],
+  workout_enabled: false,
+  workout_time: '18:00',
+  sunday_summary_enabled: false,
+  sunday_summary_time: '19:30',
+  budget_alerts_enabled: false,
+  discreet_lockscreen_text: true,
+};
+
 export interface RitmoRepository {
   readonly mode: 'supabase' | 'local_sandbox';
 
@@ -224,6 +425,8 @@ export interface RitmoRepository {
         | 'descriptive_goal'
         | 'theme_preference'
         | 'onboarding_completed_at'
+        | 'reminder_preferences_json'
+        | 'custom_day_categories_json'
       >
     >,
   ): Promise<Profile>;
@@ -346,6 +549,96 @@ export interface RitmoRepository {
     originalFoodId: string,
     substituteFoodId: string,
   ): Promise<{ updatedMealsCount: number }>;
+
+  // M3: Allenamento
+  upsertExercise(userId: string, input: UpsertExerciseInput): Promise<Exercise>;
+
+  upsertWorkoutTemplate(
+    userId: string,
+    input: UpsertWorkoutTemplateInput,
+  ): Promise<{ template: WorkoutTemplate; exercises: WorkoutTemplateExercise[] }>;
+
+  deleteWorkoutTemplate(userId: string, templateId: string): Promise<void>;
+
+  startWorkoutSession(
+    userId: string,
+    mutationId: string,
+    input: StartWorkoutSessionInput,
+  ): Promise<{ session: WorkoutSession; sets: WorkoutSet[]; deduplicated: boolean }>;
+
+  updateWorkoutSession(
+    userId: string,
+    sessionId: string,
+    patch: UpdateWorkoutSessionPatch,
+  ): Promise<WorkoutSession>;
+
+  updateWorkoutSet(
+    userId: string,
+    setId: string,
+    patch: UpdateWorkoutSetPatch,
+  ): Promise<WorkoutSet>;
+
+  addExtraWorkoutSet(userId: string, input: AddExtraWorkoutSetInput): Promise<WorkoutSet>;
+
+  deleteWorkoutSet(userId: string, setId: string): Promise<void>;
+
+  deleteWorkoutSession(userId: string, sessionId: string): Promise<void>;
+
+  logCardio(
+    userId: string,
+    mutationId: string,
+    input: LogCardioInput,
+  ): Promise<{ log: CardioLog; deduplicated: boolean }>;
+
+  deleteCardioLog(userId: string, logId: string): Promise<void>;
+
+  // M3: Corpo (zero coupling con target nutrizionali!)
+  logBodyMeasurement(
+    userId: string,
+    mutationId: string,
+    input: LogBodyMeasurementInput,
+  ): Promise<{ measurement: BodyMeasurement; deduplicated: boolean }>;
+
+  updateBodyMeasurement(
+    userId: string,
+    measurementId: string,
+    input: Partial<LogBodyMeasurementInput>,
+  ): Promise<BodyMeasurement>;
+
+  deleteBodyMeasurement(userId: string, measurementId: string): Promise<void>;
+
+  uploadBodyPhoto(userId: string, input: UploadBodyPhotoInput): Promise<BodyPhoto>;
+
+  getBodyPhotoUrl(userId: string, storagePath: string): Promise<string | null>;
+
+  deleteBodyPhoto(userId: string, photoId: string): Promise<void>;
+
+  // M3: Giornata
+  upsertDayTemplate(userId: string, input: UpsertDayTemplateInput): Promise<DayTemplate>;
+
+  deleteDayTemplate(userId: string, templateId: string): Promise<void>;
+
+  applyDayTemplate(
+    userId: string,
+    dateIso: string,
+    blocks: DayTemplateBlock[],
+  ): Promise<DayActivity[]>;
+
+  upsertDayActivity(userId: string, input: UpsertDayActivityInput): Promise<DayActivity>;
+
+  deleteDayActivity(userId: string, activityId: string): Promise<void>;
+
+  setDayActivityPriority(
+    userId: string,
+    activityId: string,
+    isPriority: boolean,
+    replaceActivityId?: string | null,
+  ): Promise<void>;
+
+  reorderDayActivities(
+    userId: string,
+    updates: Array<{ id: string; sort_order: number }>,
+  ): Promise<void>;
 }
 
 export function createEmptyUserDataset(userId: string, displayName = ''): UserDataset {
@@ -361,6 +654,8 @@ export function createEmptyUserDataset(userId: string, displayName = ''): UserDa
       descriptive_goal: null,
       theme_preference: 'light',
       onboarding_completed_at: null,
+      reminder_preferences_json: { ...DEFAULT_REMINDER_PREFERENCES },
+      custom_day_categories_json: [...DEFAULT_DAY_CATEGORIES],
       revision: 1,
       created_at: now,
       updated_at: now,
@@ -380,6 +675,16 @@ export function createEmptyUserDataset(userId: string, displayName = ''): UserDa
     purchaseItems: [],
     pantryMovements: [],
     monthlyBudgets: [],
+    exercises: [],
+    workoutTemplates: [],
+    workoutTemplateExercises: [],
+    workoutSessions: [],
+    workoutSets: [],
+    cardioLogs: [],
+    bodyMeasurements: [],
+    bodyPhotos: [],
+    dayTemplates: [],
+    dayActivities: [],
     lastSyncedAt: now,
   };
 }

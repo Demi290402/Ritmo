@@ -10,6 +10,12 @@ import {
 import { DEFAULT_TIMEZONE, getTodayIsoDate } from '../domain/dates';
 import { computePantryBalances, pantryAvailableMap, type PantryFoodBalance } from '../domain/shopping';
 import type {
+  BodyMeasurement,
+  BodyPhoto,
+  DayActivity,
+  DayTemplate,
+  DayTemplateBlock,
+  Exercise,
   Food,
   NutritionTarget,
   PantryMovementReason,
@@ -19,6 +25,8 @@ import type {
   ThemePreference,
   Unit,
   UserDataset,
+  WorkoutSession,
+  WorkoutSet,
 } from '../domain/types';
 import {
   cleanAuthCallbackUrl,
@@ -29,17 +37,28 @@ import {
 import { LocalSandboxRepository } from '../data/localSandboxRepository';
 import { SupabaseRepository } from '../data/supabaseRepository';
 import type {
+  AddExtraWorkoutSetInput,
   ConfirmExcelImportOptions,
   ConfirmExcelImportResult,
+  LogBodyMeasurementInput,
+  LogCardioInput,
   LogMealInput,
   RecordPurchaseInput,
   RitmoRepository,
   SaveMonthlyBudgetInput,
   SaveTargetInput,
+  StartWorkoutSessionInput,
   UpdateMealLogPatch,
   UpdatePurchaseInput,
+  UpdateWorkoutSessionPatch,
+  UpdateWorkoutSetPatch,
+  UploadBodyPhotoInput,
+  UpsertDayActivityInput,
+  UpsertDayTemplateInput,
+  UpsertExerciseInput,
   UpsertFoodInput,
   UpsertRecipeInput,
+  UpsertWorkoutTemplateInput,
 } from '../data/repository';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import { clearUserLocalCache, generateUuid, getPendingMutationCount } from '../offline/idbStore';
@@ -147,6 +166,44 @@ interface AppContextValue {
     originalFoodId: string,
     substituteFoodId: string,
   ) => Promise<{ updatedMealsCount: number }>;
+  // M3: Allenamento, Corpo e Giornata
+  upsertExercise: (input: UpsertExerciseInput) => Promise<Exercise>;
+  upsertWorkoutTemplate: (input: UpsertWorkoutTemplateInput) => Promise<void>;
+  deleteWorkoutTemplate: (templateId: string) => Promise<void>;
+  startWorkoutSession: (
+    input: StartWorkoutSessionInput,
+    mutationId?: string,
+  ) => Promise<{ session: WorkoutSession; deduplicated: boolean }>;
+  updateWorkoutSession: (sessionId: string, patch: UpdateWorkoutSessionPatch) => Promise<void>;
+  updateWorkoutSet: (setId: string, patch: UpdateWorkoutSetPatch) => Promise<WorkoutSet>;
+  addExtraWorkoutSet: (input: AddExtraWorkoutSetInput) => Promise<WorkoutSet>;
+  deleteWorkoutSet: (setId: string) => Promise<void>;
+  deleteWorkoutSession: (sessionId: string) => Promise<void>;
+  logCardio: (input: LogCardioInput, mutationId?: string) => Promise<{ deduplicated: boolean }>;
+  deleteCardioLog: (logId: string) => Promise<void>;
+  logBodyMeasurement: (
+    input: LogBodyMeasurementInput,
+    mutationId?: string,
+  ) => Promise<{ measurement: BodyMeasurement; deduplicated: boolean }>;
+  updateBodyMeasurement: (
+    measurementId: string,
+    input: Partial<LogBodyMeasurementInput>,
+  ) => Promise<void>;
+  deleteBodyMeasurement: (measurementId: string) => Promise<void>;
+  uploadBodyPhoto: (input: UploadBodyPhotoInput) => Promise<BodyPhoto>;
+  getBodyPhotoUrl: (storagePath: string) => Promise<string | null>;
+  deleteBodyPhoto: (photoId: string) => Promise<void>;
+  upsertDayTemplate: (input: UpsertDayTemplateInput) => Promise<DayTemplate>;
+  deleteDayTemplate: (templateId: string) => Promise<void>;
+  applyDayTemplate: (dateIso: string, blocks: DayTemplateBlock[]) => Promise<void>;
+  upsertDayActivity: (input: UpsertDayActivityInput) => Promise<DayActivity>;
+  deleteDayActivity: (activityId: string) => Promise<void>;
+  setDayActivityPriority: (
+    activityId: string,
+    isPriority: boolean,
+    replaceActivityId?: string | null,
+  ) => Promise<void>;
+  reorderDayActivities: (updates: Array<{ id: string; sort_order: number }>) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -711,6 +768,231 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  // M3 callbacks
+  const upsertExercise = useCallback(
+    async (input: UpsertExerciseInput) => {
+      const u = requireUser();
+      const ex = await activeRepo.upsertExercise(u.id, input);
+      await refreshDataset();
+      return ex;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const upsertWorkoutTemplate = useCallback(
+    async (input: UpsertWorkoutTemplateInput) => {
+      const u = requireUser();
+      await activeRepo.upsertWorkoutTemplate(u.id, input);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteWorkoutTemplate = useCallback(
+    async (templateId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteWorkoutTemplate(u.id, templateId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const startWorkoutSession = useCallback(
+    async (input: StartWorkoutSessionInput, mutationId?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.startWorkoutSession(u.id, mutationId ?? generateUuid(), input);
+      await refreshDataset();
+      return { session: res.session, deduplicated: res.deduplicated };
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updateWorkoutSession = useCallback(
+    async (sessionId: string, patch: UpdateWorkoutSessionPatch) => {
+      const u = requireUser();
+      await activeRepo.updateWorkoutSession(u.id, sessionId, patch);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updateWorkoutSet = useCallback(
+    async (setId: string, patch: UpdateWorkoutSetPatch) => {
+      const u = requireUser();
+      const saved = await activeRepo.updateWorkoutSet(u.id, setId, patch);
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const addExtraWorkoutSet = useCallback(
+    async (input: AddExtraWorkoutSetInput) => {
+      const u = requireUser();
+      const saved = await activeRepo.addExtraWorkoutSet(u.id, input);
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteWorkoutSet = useCallback(
+    async (setId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteWorkoutSet(u.id, setId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteWorkoutSession = useCallback(
+    async (sessionId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteWorkoutSession(u.id, sessionId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const logCardio = useCallback(
+    async (input: LogCardioInput, mutationId?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.logCardio(u.id, mutationId ?? generateUuid(), input);
+      await refreshDataset();
+      return { deduplicated: res.deduplicated };
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteCardioLog = useCallback(
+    async (logId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteCardioLog(u.id, logId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const logBodyMeasurement = useCallback(
+    async (input: LogBodyMeasurementInput, mutationId?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.logBodyMeasurement(u.id, mutationId ?? generateUuid(), input);
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updateBodyMeasurement = useCallback(
+    async (measurementId: string, input: Partial<LogBodyMeasurementInput>) => {
+      const u = requireUser();
+      await activeRepo.updateBodyMeasurement(u.id, measurementId, input);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteBodyMeasurement = useCallback(
+    async (measurementId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteBodyMeasurement(u.id, measurementId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const uploadBodyPhoto = useCallback(
+    async (input: UploadBodyPhotoInput) => {
+      const u = requireUser();
+      const saved = await activeRepo.uploadBodyPhoto(u.id, input);
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const getBodyPhotoUrl = useCallback(
+    async (storagePath: string) => {
+      const u = requireUser();
+      return activeRepo.getBodyPhotoUrl(u.id, storagePath);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const deleteBodyPhoto = useCallback(
+    async (photoId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteBodyPhoto(u.id, photoId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const upsertDayTemplate = useCallback(
+    async (input: UpsertDayTemplateInput) => {
+      const u = requireUser();
+      const saved = await activeRepo.upsertDayTemplate(u.id, input);
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteDayTemplate = useCallback(
+    async (templateId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteDayTemplate(u.id, templateId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const applyDayTemplate = useCallback(
+    async (dateIso: string, blocks: DayTemplateBlock[]) => {
+      const u = requireUser();
+      await activeRepo.applyDayTemplate(u.id, dateIso, blocks);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const upsertDayActivity = useCallback(
+    async (input: UpsertDayActivityInput) => {
+      const u = requireUser();
+      const saved = await activeRepo.upsertDayActivity(u.id, input);
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteDayActivity = useCallback(
+    async (activityId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteDayActivity(u.id, activityId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const setDayActivityPriority = useCallback(
+    async (activityId: string, isPriority: boolean, replaceActivityId: string | null = null) => {
+      const u = requireUser();
+      await activeRepo.setDayActivityPriority(u.id, activityId, isPriority, replaceActivityId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const reorderDayActivities = useCallback(
+    async (updates: Array<{ id: string; sort_order: number }>) => {
+      const u = requireUser();
+      await activeRepo.reorderDayActivities(u.id, updates);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
   const value: AppContextValue = {
     user,
     authLoading,
@@ -762,6 +1044,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     adjustPantryStock,
     saveMonthlyBudget,
     applySubstituteToFutureMeals,
+    upsertExercise,
+    upsertWorkoutTemplate,
+    deleteWorkoutTemplate,
+    startWorkoutSession,
+    updateWorkoutSession,
+    updateWorkoutSet,
+    addExtraWorkoutSet,
+    deleteWorkoutSet,
+    deleteWorkoutSession,
+    logCardio,
+    deleteCardioLog,
+    logBodyMeasurement,
+    updateBodyMeasurement,
+    deleteBodyMeasurement,
+    uploadBodyPhoto,
+    getBodyPhotoUrl,
+    deleteBodyPhoto,
+    upsertDayTemplate,
+    deleteDayTemplate,
+    applyDayTemplate,
+    upsertDayActivity,
+    deleteDayActivity,
+    setDayActivityPriority,
+    reorderDayActivities,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

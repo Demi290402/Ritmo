@@ -19,9 +19,18 @@ interface RitmoUserDbSchema extends DBSchema {
       applied_at: string;
     };
   };
+  private_media: {
+    key: string;
+    value: {
+      storage_path: string;
+      blob: Blob;
+      mime_type: string;
+      created_at: string;
+    };
+  };
 }
 
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const openHandles = new Map<string, Promise<IDBPDatabase<RitmoUserDbSchema>>>();
 
 export function getUserDbName(userId: string): string {
@@ -44,6 +53,9 @@ async function getUserDb(userId: string): Promise<IDBPDatabase<RitmoUserDbSchema
         }
         if (!db.objectStoreNames.contains('applied_mutations')) {
           db.createObjectStore('applied_mutations', { keyPath: 'mutation_id' });
+        }
+        if (!db.objectStoreNames.contains('private_media')) {
+          db.createObjectStore('private_media', { keyPath: 'storage_path' });
         }
       },
     });
@@ -106,6 +118,35 @@ export async function removePendingMutation(userId: string, mutationId: string):
 export async function getPendingMutationCount(userId: string): Promise<number> {
   const db = await getUserDb(userId);
   return db.count('pending_mutations');
+}
+
+export async function putPrivateMediaBlob(
+  userId: string,
+  storagePath: string,
+  blob: Blob,
+  mimeType: string,
+): Promise<void> {
+  const db = await getUserDb(userId);
+  await db.put('private_media', {
+    storage_path: storagePath,
+    blob,
+    mime_type: mimeType,
+    created_at: new Date().toISOString(),
+  });
+}
+
+export async function getPrivateMediaBlob(
+  userId: string,
+  storagePath: string,
+): Promise<{ blob: Blob; mime_type: string } | null> {
+  const db = await getUserDb(userId);
+  const rec = await db.get('private_media', storagePath);
+  return rec ? { blob: rec.blob, mime_type: rec.mime_type } : null;
+}
+
+export async function deletePrivateMediaBlob(userId: string, storagePath: string): Promise<void> {
+  const db = await getUserDb(userId);
+  await db.delete('private_media', storagePath);
 }
 
 /**
