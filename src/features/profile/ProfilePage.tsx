@@ -589,19 +589,19 @@ export function ProfilePage() {
         </div>
       </section>
 
-      {/* Export, backup e inviti (stato trasparente M4/M5) */}
+      {/* Export, backup e inviti (stato trasparente M5) */}
       <section className="card stack-sm">
         <div className="row-between">
           <div className="row" style={{ gap: 8 }}>
             <Download size={18} color="var(--forest)" />
-            <h2 className="card-title">Export, Backup JSON e Inviti</h2>
+            <h2 className="card-title">Export, Backup JSON e Account</h2>
           </div>
-          <span className="badge">M4 / M5</span>
+          <span className="badge">M5</span>
         </div>
         <p className="muted">
           Esportazione Excel protetta da formula-injection (E01), backup JSON versionato ripristinabile (E02–E03)
-          e cancellazione account server con riautenticazione (E04) saranno attivati in M5. Codice e link invito
-          amici con consenso esplicito arriveranno in M4.
+          e cancellazione account server con riautenticazione (E04) saranno attivati in M5. Codice amico e link
+          invito con consenso esplicito sono già attivi nella sezione <strong>Amici</strong>.
         </p>
       </section>
 

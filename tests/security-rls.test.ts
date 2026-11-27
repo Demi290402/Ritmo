@@ -31,7 +31,7 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
   it('Tutte le tabelle esposte in public.* hanno ENABLE e FORCE ROW LEVEL SECURITY + REVOKE da anon', () => {
     const tableMatches = Array.from(sql.matchAll(/create table if not exists public\.([a-z0-9_]+)/gi));
     const tables = tableMatches.map((m) => m[1]);
-    expect(tables.length).toBeGreaterThanOrEqual(28);
+    expect(tables.length).toBeGreaterThanOrEqual(40);
 
     for (const tbl of tables) {
       expect(sql).toMatch(new RegExp(`alter table public\\.${tbl} enable row level security;`, 'i'));
@@ -75,12 +75,24 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       '202611270003_m1_rpc_transactions.sql',
       '202611270005_m2_rls_and_rpc.sql',
       '202611270007_m3_rls_and_rpc.sql',
+      '202611270009_m4_social_rls_and_rpc.sql',
     ]) {
       const rpcFile = readFileSync(join(MIGRATIONS_DIR, file), 'utf-8');
       expect(rpcFile.toLowerCase()).not.toContain('security definer');
       expect(rpcFile.toLowerCase()).toContain('security invoker');
       expect(rpcFile.toLowerCase()).toContain('set search_path = public');
     }
+
+    // Verifica sicurezza Edge Function AI opzionale (P04, P05, F08)
+    const aiFn = readFileSync(
+      resolve(ROOT, 'supabase/functions/ritmo-ai-extract/index.ts'),
+      'utf-8',
+    );
+    expect(aiFn).toContain("Deno.env.get('AI_ENABLED') === 'true'");
+    expect(aiFn).toContain("Deno.env.get('GEMINI_API_KEY')");
+    expect(aiFn).toContain('.eq(\'user_id\', userId)');
+    expect(aiFn).toContain('ai_extraction_cache');
+    expect(aiFn).not.toMatch(/AIza[0-9A-Za-z\-_]{20,}/);
   });
 
   it('Nessun trigger o policy SQL ha nomi vuoti o sintassi troncata', () => {
@@ -96,7 +108,11 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       resolve(ROOT, 'supabase/apply_m3_in_sql_editor.sql'),
       'utf-8',
     );
-    for (const chunk of [sql, combinedM1, combinedM2, combinedM3]) {
+    const combinedM4 = readFileSync(
+      resolve(ROOT, 'supabase/apply_m4_in_sql_editor.sql'),
+      'utf-8',
+    );
+    for (const chunk of [sql, combinedM1, combinedM2, combinedM3, combinedM4]) {
       expect(chunk).not.toMatch(/drop trigger if exists\s+on\b/i);
       expect(chunk).not.toMatch(/create trigger\s*\r?\n/i);
     }
@@ -106,6 +122,8 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(combinedM3).toContain('drop trigger if exists trg_workout_sessions_touch on public.workout_sessions;');
     expect(combinedM3).toContain('drop trigger if exists trg_body_measurements_touch on public.body_measurements;');
     expect(combinedM3).toContain('drop trigger if exists trg_day_activities_touch on public.day_activities;');
+    expect(combinedM4).toContain('drop trigger if exists trg_social_profiles_touch on public.social_profiles;');
+    expect(combinedM4).toContain('drop trigger if exists trg_shared_items_touch on public.shared_items;');
   });
 
   it('P06: nessuna secret key nel frontend o in .env.example e nessun riferimento a fixtures/private in src/ o public/', () => {

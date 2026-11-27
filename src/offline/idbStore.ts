@@ -1,5 +1,90 @@
 import { deleteDB, openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { PendingMutation, UserDataset } from '../domain/types';
+import type {
+  Comment,
+  FriendRequest,
+  Friendship,
+  PendingMutation,
+  Reaction,
+  SharedItem,
+  SharedRecipeItem,
+  SharingPreferences,
+  SocialProfile,
+  UserBlock,
+  UserDataset,
+} from '../domain/types';
+
+export interface LocalSocialHubState {
+  socialProfiles: SocialProfile[];
+  sharingPreferences: SharingPreferences[];
+  friendRequests: FriendRequest[];
+  friendships: Friendship[];
+  blocks: UserBlock[];
+  sharedItems: SharedItem[];
+  sharedRecipeItems: SharedRecipeItem[];
+  reactions: Reaction[];
+  comments: Comment[];
+}
+
+interface RitmoLocalSocialHubDbSchema extends DBSchema {
+  hub: {
+    key: string;
+    value: LocalSocialHubState;
+  };
+}
+
+const SOCIAL_HUB_DB_NAME = 'ritmo_local_social_hub_v1';
+let socialHubPromise: Promise<IDBPDatabase<RitmoLocalSocialHubDbSchema>> | null = null;
+
+async function getSocialHubDb(): Promise<IDBPDatabase<RitmoLocalSocialHubDbSchema>> {
+  if (!socialHubPromise) {
+    socialHubPromise = openDB<RitmoLocalSocialHubDbSchema>(SOCIAL_HUB_DB_NAME, 1, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains('hub')) {
+          db.createObjectStore('hub');
+        }
+      },
+    });
+  }
+  return socialHubPromise;
+}
+
+export function createEmptySocialHubState(): LocalSocialHubState {
+  return {
+    socialProfiles: [],
+    sharingPreferences: [],
+    friendRequests: [],
+    friendships: [],
+    blocks: [],
+    sharedItems: [],
+    sharedRecipeItems: [],
+    reactions: [],
+    comments: [],
+  };
+}
+
+export async function readLocalSocialHub(): Promise<LocalSocialHubState> {
+  const db = await getSocialHubDb();
+  const data = await db.get('hub', 'state');
+  return data ?? createEmptySocialHubState();
+}
+
+export async function writeLocalSocialHub(state: LocalSocialHubState): Promise<void> {
+  const db = await getSocialHubDb();
+  await db.put('hub', state, 'state');
+}
+
+export async function clearLocalSocialHub(): Promise<void> {
+  if (socialHubPromise) {
+    try {
+      const db = await socialHubPromise;
+      db.close();
+    } catch {
+      // ignore
+    }
+    socialHubPromise = null;
+  }
+  await deleteDB(SOCIAL_HUB_DB_NAME);
+}
 
 interface RitmoUserDbSchema extends DBSchema {
   dataset: {

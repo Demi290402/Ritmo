@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Camera, Plus, Trash2 } from 'lucide-react';
 import { BottomSheet } from '../../components/BottomSheet';
+import { PrivateMediaImage } from '../../components/PrivateMediaImage';
 import { useApp } from '../../app/AppContext';
 import { computeRecipeTotals } from '../../domain/nutrition';
 import { formatEuro, formatGrams, formatKcal } from '../../domain/format';
@@ -21,8 +22,39 @@ interface IngredientRowDraft {
 }
 
 export function RecipeEditorSheet({ open, editingRecipe, onClose }: RecipeEditorSheetProps) {
-  const { dataset, foodsById, ingredientsByRecipeId, upsertRecipe, showToast } = useApp();
+  const {
+    dataset,
+    foodsById,
+    ingredientsByRecipeId,
+    upsertRecipe,
+    uploadRecipePhoto,
+    removeRecipePhoto,
+    showToast,
+  } = useApp();
   const foods = dataset?.foods ?? [];
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+
+  async function handleRecipePhotoChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !editingRecipe) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      showToast('Usa JPG, PNG o WebP per la foto della ricetta.', 'error');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('Foto troppo grande (max 10 MB).', 'error');
+      return;
+    }
+    setUploadingPhoto(true);
+    try {
+      await uploadRecipePhoto(editingRecipe.id, file, file.name, file.type);
+      showToast('Foto ricetta salvata nel tuo archivio privato.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore caricamento foto ricetta.', 'error');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  }
 
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
@@ -482,6 +514,48 @@ export function RecipeEditorSheet({ open, editingRecipe, onClose }: RecipeEditor
             onChange={(e) => setNotes(e.target.value)}
           />
         </div>
+
+        {/* Foto privata della ricetta (distinta dalla foto del singolo pasto consumato, SPEC §5) */}
+        {editingRecipe && (
+          <div className="card card-strong stack-xs" style={{ padding: 12, borderRadius: 12 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: '0.84rem' }}>Foto ricetta (archivio privato)</strong>
+              <span className="badge">Distinta dalle foto pasto</span>
+            </div>
+            <PrivateMediaImage
+              storagePath={
+                (dataset?.recipes ?? []).find((r) => r.id === editingRecipe.id)?.image_storage_path
+              }
+              alt={`Foto ricetta ${editingRecipe.name}`}
+              height={140}
+              showNeutralPlaceholder
+            />
+            <div className="row-wrap" style={{ gap: 6 }}>
+              <input
+                id="rc-photo-input"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="sr-only"
+                onChange={(e) => void handleRecipePhotoChange(e)}
+              />
+              <label htmlFor="rc-photo-input" className="btn btn-soft btn-sm" style={{ cursor: 'pointer' }}>
+                <Camera size={14} /> {uploadingPhoto ? 'Caricamento...' : 'Carica / cambia foto'}
+              </label>
+              {(dataset?.recipes ?? []).find((r) => r.id === editingRecipe.id)?.image_storage_path && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ color: 'var(--danger)' }}
+                  onClick={() =>
+                    void removeRecipePhoto(editingRecipe.id).then(() => showToast('Foto ricetta rimossa.'))
+                  }
+                >
+                  <Trash2 size={14} /> Rimuovi foto
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
           <button type="button" className="btn btn-ghost" onClick={onClose}>

@@ -34,6 +34,7 @@ import { BudgetSheet } from './BudgetSheet';
 import { MonthlyComparisonChart } from './MonthlyComparisonChart';
 import { PantryAdjustSheet } from './PantryAdjustSheet';
 import { PurchaseSheet, type PurchaseSheetMode } from './PurchaseSheet';
+import { ReceiptVerifySheet } from './ReceiptVerifySheet';
 import { StorePriceComparisonCard } from './StorePriceComparisonCard';
 
 interface ShoppingTabProps {
@@ -63,6 +64,7 @@ export function ShoppingTab({ weekMonday, weekPlannedMeals }: ShoppingTabProps) 
   const [purchaseSheet, setPurchaseSheet] = useState<PurchaseSheetMode | null>(null);
   const [pantryFood, setPantryFood] = useState<Food | null>(null);
   const [budgetOpen, setBudgetOpen] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
 
   const purchases = dataset?.purchases ?? [];
   const purchaseItems = dataset?.purchaseItems ?? [];
@@ -273,14 +275,10 @@ export function ShoppingTab({ weekMonday, weekPlannedMeals }: ShoppingTabProps) 
           </button>
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={() =>
-              showToast(
-                'La lettura automatica degli scontrini fotografati con AI opzionale e verifica righe arriverà in M4.',
-              )
-            }
+            className="btn btn-soft btn-sm"
+            onClick={() => setReceiptOpen(true)}
           >
-            <Camera size={15} /> Scontrino (M4)
+            <Camera size={15} /> Scontrino
           </button>
         </div>
       </div>
@@ -633,6 +631,11 @@ export function ShoppingTab({ weekMonday, weekPlannedMeals }: ShoppingTabProps) 
         monthKey={selectedMonthKey}
         existingBudget={monthBudget}
         onClose={() => setBudgetOpen(false)}
+      />
+      <ReceiptVerifySheet
+        open={receiptOpen}
+        planWeekStart={weekMonday}
+        onClose={() => setReceiptOpen(false)}
       />
     </div>
   );

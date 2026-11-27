@@ -1,16 +1,28 @@
 import { addDays } from '../domain/dates';
 import { DEFAULT_DAY_CATEGORIES, MAX_DAILY_PRIORITIES } from '../domain/day';
+import {
+  buildSharedRecipeCopyPlan,
+  canUserReadSharedItem,
+  createDefaultSharingPreferences,
+  generateFriendCode,
+  isCategoryEnabledInPrefs,
+  validateCommentBody,
+  validateUsername,
+} from '../domain/social';
 import { normalizeExerciseName } from '../domain/workouts';
 import type {
   BodyMeasurement,
   BodyPhoto,
   CardioLog,
+  Comment,
   DayActivity,
   DayTemplate,
   DayTemplateBlock,
   DocumentRecord,
   Exercise,
   Food,
+  FriendRequest,
+  Friendship,
   ImportJobRecord,
   MealLog,
   MealLogItem,
@@ -23,10 +35,17 @@ import type {
   Profile,
   Purchase,
   PurchaseItem,
+  Reaction,
   Recipe,
   RecipeIngredient,
+  SharedItem,
+  SharedRecipeItem,
+  SharingPreferences,
+  SocialProfile,
+  SocialSearchResult,
   Store,
   Unit,
+  UserBlock,
   UserDataset,
   WaterEvent,
   WorkoutSession,
@@ -42,18 +61,23 @@ import {
   putPrivateMediaBlob,
   readAppliedMutation,
   readCachedDataset,
+  readLocalSocialHub,
   recordAppliedMutation,
   writeCachedDataset,
+  writeLocalSocialHub,
 } from '../offline/idbStore';
 import {
   createEmptyUserDataset,
   DEFAULT_REMINDER_PREFERENCES,
   type AddExtraWorkoutSetInput,
+  type AiReceiptExtractionResult,
+  type ArchiveDocumentInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
   type LogBodyMeasurementInput,
   type LogCardioInput,
   type LogMealInput,
+  type PublishSharedItemInput,
   type RecordPurchaseInput,
   type RitmoRepository,
   type SaveMonthlyBudgetInput,
@@ -111,6 +135,16 @@ export class LocalSandboxRepository implements RitmoRepository {
         bodyPhotos: existing.bodyPhotos ?? [],
         dayTemplates: existing.dayTemplates ?? [],
         dayActivities: existing.dayActivities ?? [],
+        socialProfile: existing.socialProfile ?? null,
+        sharingPreferences:
+          existing.sharingPreferences ?? createDefaultSharingPreferences(userId),
+        friendRequests: existing.friendRequests ?? [],
+        friendships: existing.friendships ?? [],
+        blocks: existing.blocks ?? [],
+        sharedItems: existing.sharedItems ?? [],
+        sharedRecipeItems: existing.sharedRecipeItems ?? [],
+        reactions: existing.reactions ?? [],
+        comments: existing.comments ?? [],
       };
     }
     const fresh = createEmptyUserDataset(userId, fallbackDisplayName);
@@ -128,7 +162,101 @@ export class LocalSandboxRepository implements RitmoRepository {
   }
 
   async loadDataset(userId: string, fallbackDisplayName = ''): Promise<UserDataset> {
-    return this.ensureDataset(userId, fallbackDisplayName);
+    const ds = await this.ensureDataset(userId, fallbackDisplayName);
+    const hub = await readLocalSocialHub();
+
+    const profileByUid = new Map(hub.socialProfiles.map((p) => [p.user_id, p]));
+    const prefsByUid = new Map(hub.sharingPreferences.map((p) => [p.user_id, p]));
+
+    const mySocialProfile = profileByUid.get(userId) ?? null;
+    const myPrefs = prefsByUid.get(userId) ?? createDefaultSharingPreferences(userId);
+
+    const myFriendRequests: FriendRequest[] = hub.friendRequests
+      .filter((r) => r.requester_id === userId || r.recipient_id === userId)
+      .map((r) => {
+        const otherId = r.requester_id === userId ? r.recipient_id : r.requester_id;
+        const other = profileByUid.get(otherId);
+        return {
+          ...r,
+          other_username: other?.username,
+          other_display_name: other?.display_name,
+        };
+      });
+
+    const myFriendships: Friendship[] = hub.friendships
+      .filter((f) => f.user_low_id === userId || f.user_high_id === userId)
+      .map((f) => {
+        const fid = f.user_low_id === userId ? f.user_high_id : f.user_low_id;
+        const friend = profileByUid.get(fid);
+        return {
+          ...f,
+          friend_user_id: fid,
+          friend_username: friend?.username,
+          friend_display_name: friend?.display_name,
+        };
+      });
+
+    const myBlocks: UserBlock[] = hub.blocks
+      .filter((b) => b.blocker_id === userId)
+      .map((b) => {
+        const blocked = profileByUid.get(b.blocked_id);
+        return {
+          ...b,
+          blocked_username: blocked?.username,
+          blocked_display_name: blocked?.display_name,
+        };
+      });
+
+    // Filtra rigorosamente i contenuti condivisi visibili con la stessa regola server RLS (S03–S05)
+    const visibleItems: SharedItem[] = hub.sharedItems
+      .filter((item) =>
+        canUserReadSharedItem({
+          viewerUserId: userId,
+          item,
+          ownerPrefs: prefsByUid.get(item.owner_id),
+          friendships: hub.friendships,
+          blocks: hub.blocks,
+        }),
+      )
+      .map((item) => {
+        const owner = profileByUid.get(item.owner_id);
+        return {
+          ...item,
+          owner_username: owner?.username,
+          owner_display_name: owner?.display_name,
+        };
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+    const visibleIds = new Set(visibleItems.map((i) => i.id));
+    const visibleRecipeItems = hub.sharedRecipeItems.filter((sri) =>
+      visibleIds.has(sri.shared_item_id),
+    );
+    const visibleReactions = hub.reactions.filter((r) => visibleIds.has(r.shared_item_id));
+    const visibleComments: Comment[] = hub.comments
+      .filter((c) => visibleIds.has(c.shared_item_id))
+      .map((c) => {
+        const author = profileByUid.get(c.author_id);
+        return {
+          ...c,
+          author_username: author?.username,
+          author_display_name: author?.display_name,
+        };
+      })
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+
+    return {
+      ...ds,
+      socialProfile: mySocialProfile,
+      sharingPreferences: myPrefs,
+      friendRequests: myFriendRequests,
+      friendships: myFriendships,
+      blocks: myBlocks,
+      sharedItems: visibleItems,
+      sharedRecipeItems: visibleRecipeItems,
+      reactions: visibleReactions,
+      comments: visibleComments,
+    };
   }
 
   async updateProfile(
@@ -2112,5 +2240,750 @@ export class LocalSandboxRepository implements RitmoRepository {
           : a,
       ),
     });
+  }
+
+  // ===========================================================================
+  // M4: ARCHIVIO DOCUMENTI AVANZATO, FOTO RICETTE/PASTI E AI OPZIONALE
+  // ===========================================================================
+
+  async archiveDocument(userId: string, input: ArchiveDocumentInput): Promise<DocumentRecord> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const id = generateUuid();
+    let storagePath: string | null = null;
+
+    if (input.file_blob) {
+      const safeName = input.file_name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      storagePath = `${userId}/docs/${id}-${safeName}`;
+      await putPrivateMediaBlob(userId, storagePath, input.file_blob, input.mime_type);
+    }
+
+    const doc: DocumentRecord = {
+      id,
+      user_id: userId,
+      file_name: input.file_name,
+      mime_type: input.mime_type,
+      size_bytes: input.size_bytes,
+      sha256_hex: input.sha256_hex,
+      storage_path: storagePath,
+      status: input.status,
+      destination: input.destination,
+      parser_version: input.parser_version,
+      metadata_json: input.metadata_json,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    await this.save(userId, { ...ds, documents: [doc, ...ds.documents] });
+    return doc;
+  }
+
+  async updateDocumentMetadata(
+    userId: string,
+    documentId: string,
+    patch: { status?: DocumentRecord['status']; metadata_json?: Record<string, unknown> },
+  ): Promise<DocumentRecord> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.documents.find((d) => d.id === documentId && d.user_id === userId);
+    if (!existing) throw new Error('Documento non trovato.');
+    const updated: DocumentRecord = {
+      ...existing,
+      status: patch.status ?? existing.status,
+      metadata_json: patch.metadata_json
+        ? { ...existing.metadata_json, ...patch.metadata_json }
+        : existing.metadata_json,
+      revision: existing.revision + 1,
+      updated_at: new Date().toISOString(),
+    };
+    await this.save(userId, {
+      ...ds,
+      documents: ds.documents.map((d) => (d.id === documentId ? updated : d)),
+    });
+    return updated;
+  }
+
+  async getDocumentDownloadUrl(userId: string, storagePath: string): Promise<string | null> {
+    return this.getPrivateMediaUrl(userId, storagePath);
+  }
+
+  async uploadRecipePhoto(
+    userId: string,
+    recipeId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string> {
+    const ds = await this.ensureDataset(userId);
+    const rec = ds.recipes.find((r) => r.id === recipeId && r.user_id === userId);
+    if (!rec) throw new Error('Ricetta non trovata.');
+    const ext = fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const path = `${userId}/recipes/${recipeId}-${Date.now()}.${ext}`;
+    if (rec.image_storage_path) {
+      await deletePrivateMediaBlob(userId, rec.image_storage_path);
+    }
+    await putPrivateMediaBlob(userId, path, file, mimeType);
+    const now = new Date().toISOString();
+    await this.save(userId, {
+      ...ds,
+      recipes: ds.recipes.map((r) =>
+        r.id === recipeId
+          ? { ...r, image_storage_path: path, revision: r.revision + 1, updated_at: now }
+          : r,
+      ),
+    });
+    return path;
+  }
+
+  async removeRecipePhoto(userId: string, recipeId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const rec = ds.recipes.find((r) => r.id === recipeId && r.user_id === userId);
+    if (rec?.image_storage_path) {
+      await deletePrivateMediaBlob(userId, rec.image_storage_path);
+    }
+    await this.save(userId, {
+      ...ds,
+      recipes: ds.recipes.map((r) =>
+        r.id === recipeId
+          ? { ...r, image_storage_path: null, revision: r.revision + 1, updated_at: new Date().toISOString() }
+          : r,
+      ),
+    });
+  }
+
+  async uploadMealLogPhoto(
+    userId: string,
+    mealLogId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string> {
+    const ds = await this.ensureDataset(userId);
+    const log = ds.mealLogs.find((l) => l.id === mealLogId && l.user_id === userId);
+    if (!log) throw new Error('Registrazione pasto non trovata.');
+    const ext = fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const path = `${userId}/meals/${mealLogId}-${Date.now()}.${ext}`;
+    if (log.photo_storage_path) {
+      await deletePrivateMediaBlob(userId, log.photo_storage_path);
+    }
+    await putPrivateMediaBlob(userId, path, file, mimeType);
+    await this.save(userId, {
+      ...ds,
+      mealLogs: ds.mealLogs.map((l) =>
+        l.id === mealLogId ? { ...l, photo_storage_path: path, revision: l.revision + 1 } : l,
+      ),
+    });
+    return path;
+  }
+
+  async removeMealLogPhoto(userId: string, mealLogId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const log = ds.mealLogs.find((l) => l.id === mealLogId && l.user_id === userId);
+    if (log?.photo_storage_path) {
+      await deletePrivateMediaBlob(userId, log.photo_storage_path);
+    }
+    await this.save(userId, {
+      ...ds,
+      mealLogs: ds.mealLogs.map((l) =>
+        l.id === mealLogId ? { ...l, photo_storage_path: null, revision: l.revision + 1 } : l,
+      ),
+    });
+  }
+
+  async getPrivateMediaUrl(userId: string, storagePath: string): Promise<string | null> {
+    return this.getBodyPhotoUrl(userId, storagePath);
+  }
+
+  async requestAiReceiptExtraction(
+    _userId: string,
+    _documentId: string,
+  ): Promise<AiReceiptExtractionResult> {
+    // In sandbox locale l'AI backend non è configurata (F02: nessuna estrazione finta!)
+    return {
+      ai_enabled: false,
+      error:
+        'AI opzionale disattivata in modalità locale. Puoi verificare e registrare manualmente le righe dello scontrino guardando la foto caricata.',
+    };
+  }
+
+  // ===========================================================================
+  // M4: SOCIALE (S01–S07) — ISOLATO E CONTROLLATO CON LE STESSE REGOLE SERVER RLS
+  // ===========================================================================
+
+  async upsertSocialProfile(
+    userId: string,
+    input: { username: string; display_name: string },
+  ): Promise<SocialProfile> {
+    const check = validateUsername(input.username);
+    if (!check.valid) throw new Error(check.error);
+
+    const hub = await readLocalSocialHub();
+    const conflict = hub.socialProfiles.find(
+      (p) => p.normalized_username === check.normalized && p.user_id !== userId,
+    );
+    if (conflict) {
+      throw new Error(`Lo username @${check.normalized} è già occupato.`);
+    }
+
+    const now = new Date().toISOString();
+    const existing = hub.socialProfiles.find((p) => p.user_id === userId);
+    const saved: SocialProfile = existing
+      ? {
+          ...existing,
+          username: check.normalized,
+          normalized_username: check.normalized,
+          display_name: input.display_name.trim() || check.normalized,
+          revision: existing.revision + 1,
+          updated_at: now,
+        }
+      : {
+          user_id: userId,
+          username: check.normalized,
+          normalized_username: check.normalized,
+          display_name: input.display_name.trim() || check.normalized,
+          avatar_storage_path: null,
+          friend_code: generateFriendCode(),
+          friend_code_rotated_at: now,
+          revision: 1,
+          created_at: now,
+          updated_at: now,
+        };
+
+    const nextProfiles = existing
+      ? hub.socialProfiles.map((p) => (p.user_id === userId ? saved : p))
+      : [...hub.socialProfiles, saved];
+
+    // Crea sempre le 5 preferenze spente di default se assenti (S01)
+    const hasPrefs = hub.sharingPreferences.some((sp) => sp.user_id === userId);
+    const nextPrefs = hasPrefs
+      ? hub.sharingPreferences
+      : [...hub.sharingPreferences, createDefaultSharingPreferences(userId)];
+
+    await writeLocalSocialHub({
+      ...hub,
+      socialProfiles: nextProfiles,
+      sharingPreferences: nextPrefs,
+    });
+    return saved;
+  }
+
+  async rotateFriendCode(userId: string): Promise<SocialProfile> {
+    const hub = await readLocalSocialHub();
+    const existing = hub.socialProfiles.find((p) => p.user_id === userId);
+    if (!existing) throw new Error('Configura prima il tuo username sociale.');
+    const now = new Date().toISOString();
+    const updated: SocialProfile = {
+      ...existing,
+      friend_code: generateFriendCode(),
+      friend_code_rotated_at: now,
+      revision: existing.revision + 1,
+      updated_at: now,
+    };
+    await writeLocalSocialHub({
+      ...hub,
+      socialProfiles: hub.socialProfiles.map((p) => (p.user_id === userId ? updated : p)),
+    });
+    return updated;
+  }
+
+  async updateSharingPreferences(
+    userId: string,
+    patch: Partial<
+      Pick<
+        SharingPreferences,
+        | 'share_workouts_pr'
+        | 'share_recipes_photos'
+        | 'share_consistency'
+        | 'share_weight_trend'
+        | 'share_weekly_plan'
+      >
+    >,
+  ): Promise<SharingPreferences> {
+    const hub = await readLocalSocialHub();
+    const existing =
+      hub.sharingPreferences.find((sp) => sp.user_id === userId) ??
+      createDefaultSharingPreferences(userId);
+    const updated: SharingPreferences = {
+      ...existing,
+      ...patch,
+      revision: existing.revision + 1,
+      updated_at: new Date().toISOString(),
+    };
+    const exists = hub.sharingPreferences.some((sp) => sp.user_id === userId);
+    await writeLocalSocialHub({
+      ...hub,
+      sharingPreferences: exists
+        ? hub.sharingPreferences.map((sp) => (sp.user_id === userId ? updated : sp))
+        : [...hub.sharingPreferences, updated],
+    });
+    return updated;
+  }
+
+  async searchSocialProfiles(userId: string, query: string): Promise<SocialSearchResult[]> {
+    const q = query.trim().toLowerCase().replace(/^@/, '');
+    if (!q) return [];
+    const hub = await readLocalSocialHub();
+    return hub.socialProfiles
+      .filter((sp) => {
+        if (sp.user_id === userId) return false;
+        const blocked = hub.blocks.some(
+          (b) =>
+            (b.blocker_id === userId && b.blocked_id === sp.user_id) ||
+            (b.blocker_id === sp.user_id && b.blocked_id === userId),
+        );
+        if (blocked) return false;
+        return (
+          sp.normalized_username.includes(q) || sp.display_name.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 15)
+      .map((sp) => ({
+        user_id: sp.user_id,
+        username: sp.username,
+        display_name: sp.display_name,
+      }));
+  }
+
+  async sendFriendRequestByUserId(userId: string, recipientUserId: string): Promise<FriendRequest> {
+    if (recipientUserId === userId) throw new Error('Non puoi inviare una richiesta a te stesso.');
+    const hub = await readLocalSocialHub();
+    const blocked = hub.blocks.some(
+      (b) =>
+        (b.blocker_id === userId && b.blocked_id === recipientUserId) ||
+        (b.blocker_id === recipientUserId && b.blocked_id === userId),
+    );
+    if (blocked) throw new Error('Impossibile inviare la richiesta a questo utente.');
+
+    const [low, high] =
+      userId < recipientUserId ? [userId, recipientUserId] : [recipientUserId, userId];
+    if (hub.friendships.some((f) => f.user_low_id === low && f.user_high_id === high)) {
+      throw new Error('Siete già amici.');
+    }
+    const existingPending = hub.friendRequests.find(
+      (r) =>
+        r.status === 'pending' &&
+        ((r.requester_id === userId && r.recipient_id === recipientUserId) ||
+          (r.requester_id === recipientUserId && r.recipient_id === userId)),
+    );
+    if (existingPending) return existingPending;
+
+    const now = new Date().toISOString();
+    const req: FriendRequest = {
+      id: generateUuid(),
+      requester_id: userId,
+      recipient_id: recipientUserId,
+      status: 'pending',
+      via_code: null,
+      created_at: now,
+      updated_at: now,
+    };
+    await writeLocalSocialHub({ ...hub, friendRequests: [...hub.friendRequests, req] });
+    return req;
+  }
+
+  async sendFriendRequestByCode(userId: string, friendCode: string): Promise<FriendRequest> {
+    const code = friendCode.trim().toUpperCase();
+    const hub = await readLocalSocialHub();
+    const target = hub.socialProfiles.find((p) => p.friend_code.toUpperCase() === code);
+    if (!target) throw new Error('Codice amico non trovato.');
+    if (target.user_id === userId) throw new Error('Non puoi usare il tuo stesso codice amico.');
+    const req = await this.sendFriendRequestByUserId(userId, target.user_id);
+    // Aggiorna tracciamento via_code
+    const freshHub = await readLocalSocialHub();
+    const updatedReq = { ...req, via_code: code };
+    await writeLocalSocialHub({
+      ...freshHub,
+      friendRequests: freshHub.friendRequests.map((r) => (r.id === req.id ? updatedReq : r)),
+    });
+    return updatedReq;
+  }
+
+  async respondFriendRequest(
+    userId: string,
+    requestId: string,
+    action: 'accept' | 'reject' | 'cancel',
+  ): Promise<void> {
+    const hub = await readLocalSocialHub();
+    const req = hub.friendRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return;
+
+    const now = new Date().toISOString();
+    if (action === 'accept') {
+      if (req.recipient_id !== userId) throw new Error('Solo il destinatario può accettare.');
+      const [low, high] =
+        req.requester_id < req.recipient_id
+          ? [req.requester_id, req.recipient_id]
+          : [req.recipient_id, req.requester_id];
+      const already = hub.friendships.some((f) => f.user_low_id === low && f.user_high_id === high);
+      const nextFriendships = already
+        ? hub.friendships
+        : [
+            ...hub.friendships,
+            {
+              id: generateUuid(),
+              user_low_id: low,
+              user_high_id: high,
+              created_by: userId,
+              created_at: now,
+            },
+          ];
+      await writeLocalSocialHub({
+        ...hub,
+        friendRequests: hub.friendRequests.map((r) =>
+          r.id === requestId ? { ...r, status: 'accepted', updated_at: now } : r,
+        ),
+        friendships: nextFriendships,
+      });
+    } else if (action === 'reject') {
+      if (req.recipient_id !== userId) throw new Error('Solo il destinatario può rifiutare.');
+      await writeLocalSocialHub({
+        ...hub,
+        friendRequests: hub.friendRequests.map((r) =>
+          r.id === requestId ? { ...r, status: 'rejected', updated_at: now } : r,
+        ),
+      });
+    } else {
+      if (req.requester_id !== userId) throw new Error('Solo il mittente può annullare.');
+      await writeLocalSocialHub({
+        ...hub,
+        friendRequests: hub.friendRequests.map((r) =>
+          r.id === requestId ? { ...r, status: 'cancelled', updated_at: now } : r,
+        ),
+      });
+    }
+  }
+
+  async removeFriendship(userId: string, otherUserId: string): Promise<void> {
+    const hub = await readLocalSocialHub();
+    const [low, high] = userId < otherUserId ? [userId, otherUserId] : [otherUserId, userId];
+    await writeLocalSocialHub({
+      ...hub,
+      friendships: hub.friendships.filter((f) => !(f.user_low_id === low && f.user_high_id === high)),
+    });
+  }
+
+  async blockUser(userId: string, blockedUserId: string): Promise<void> {
+    if (blockedUserId === userId) throw new Error('Non puoi bloccare te stesso.');
+    const hub = await readLocalSocialHub();
+    const [low, high] =
+      userId < blockedUserId ? [userId, blockedUserId] : [blockedUserId, userId];
+    const now = new Date().toISOString();
+    const alreadyBlocked = hub.blocks.some(
+      (b) => b.blocker_id === userId && b.blocked_id === blockedUserId,
+    );
+    await writeLocalSocialHub({
+      ...hub,
+      friendships: hub.friendships.filter((f) => !(f.user_low_id === low && f.user_high_id === high)),
+      friendRequests: hub.friendRequests.map((r) =>
+        r.status === 'pending' &&
+        ((r.requester_id === userId && r.recipient_id === blockedUserId) ||
+          (r.requester_id === blockedUserId && r.recipient_id === userId))
+          ? { ...r, status: 'cancelled', updated_at: now }
+          : r,
+      ),
+      blocks: alreadyBlocked
+        ? hub.blocks
+        : [
+            ...hub.blocks,
+            { id: generateUuid(), blocker_id: userId, blocked_id: blockedUserId, created_at: now },
+          ],
+    });
+  }
+
+  async unblockUser(userId: string, blockedUserId: string): Promise<void> {
+    const hub = await readLocalSocialHub();
+    await writeLocalSocialHub({
+      ...hub,
+      blocks: hub.blocks.filter(
+        (b) => !(b.blocker_id === userId && b.blocked_id === blockedUserId),
+      ),
+    });
+  }
+
+  async publishSharedItem(userId: string, input: PublishSharedItemInput): Promise<SharedItem> {
+    const hub = await readLocalSocialHub();
+    const prefs = hub.sharingPreferences.find((sp) => sp.user_id === userId);
+    if (!isCategoryEnabledInPrefs(prefs, input.category)) {
+      throw new Error(
+        'Attiva prima l’interruttore di questa categoria nelle preferenze di condivisione.',
+      );
+    }
+    const now = new Date().toISOString();
+    const itemId = generateUuid();
+    const item: SharedItem = {
+      id: itemId,
+      owner_id: userId,
+      category: input.category,
+      title: input.title.trim(),
+      summary_text: input.summary_text.trim(),
+      payload_json: input.payload_json,
+      revoked_at: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const nextRecipes: SharedRecipeItem[] = [...hub.sharedRecipeItems];
+    if (input.category === 'recipes_photos' && input.recipe_snapshot) {
+      nextRecipes.push({
+        id: generateUuid(),
+        shared_item_id: itemId,
+        owner_id: userId,
+        ...input.recipe_snapshot,
+        created_at: now,
+      });
+    }
+
+    await writeLocalSocialHub({
+      ...hub,
+      sharedItems: [item, ...hub.sharedItems],
+      sharedRecipeItems: nextRecipes,
+    });
+    return item;
+  }
+
+  async revokeSharedItem(userId: string, sharedItemId: string): Promise<void> {
+    const hub = await readLocalSocialHub();
+    const now = new Date().toISOString();
+    await writeLocalSocialHub({
+      ...hub,
+      sharedItems: hub.sharedItems.map((si) =>
+        si.id === sharedItemId && si.owner_id === userId
+          ? { ...si, revoked_at: now, revision: si.revision + 1, updated_at: now }
+          : si,
+      ),
+    });
+  }
+
+  async toggleReaction(userId: string, sharedItemId: string): Promise<{ active: boolean }> {
+    const hub = await readLocalSocialHub();
+    const item = hub.sharedItems.find((i) => i.id === sharedItemId);
+    if (
+      !item ||
+      !canUserReadSharedItem({
+        viewerUserId: userId,
+        item,
+        ownerPrefs: hub.sharingPreferences.find((p) => p.user_id === item.owner_id),
+        friendships: hub.friendships,
+        blocks: hub.blocks,
+      })
+    ) {
+      throw new Error('Contenuto non accessibile o permesso revocato.');
+    }
+
+    const existing = hub.reactions.find(
+      (r) => r.shared_item_id === sharedItemId && r.user_id === userId,
+    );
+    if (existing) {
+      await writeLocalSocialHub({
+        ...hub,
+        reactions: hub.reactions.filter((r) => r.id !== existing.id),
+      });
+      return { active: false };
+    }
+
+    const created: Reaction = {
+      id: generateUuid(),
+      shared_item_id: sharedItemId,
+      user_id: userId,
+      reaction_type: 'applause',
+      created_at: new Date().toISOString(),
+    };
+    await writeLocalSocialHub({ ...hub, reactions: [...hub.reactions, created] });
+    return { active: true };
+  }
+
+  async addComment(userId: string, sharedItemId: string, body: string): Promise<Comment> {
+    const check = validateCommentBody(body);
+    if (!check.valid) throw new Error(check.error);
+
+    const hub = await readLocalSocialHub();
+    const item = hub.sharedItems.find((i) => i.id === sharedItemId);
+    if (
+      !item ||
+      !canUserReadSharedItem({
+        viewerUserId: userId,
+        item,
+        ownerPrefs: hub.sharingPreferences.find((p) => p.user_id === item.owner_id),
+        friendships: hub.friendships,
+        blocks: hub.blocks,
+      })
+    ) {
+      throw new Error('Non puoi commentare questo contenuto (permesso revocato o bloccato).');
+    }
+
+    const now = new Date().toISOString();
+    const comment: Comment = {
+      id: generateUuid(),
+      shared_item_id: sharedItemId,
+      author_id: userId,
+      body: check.text,
+      created_at: now,
+      updated_at: now,
+    };
+    await writeLocalSocialHub({ ...hub, comments: [...hub.comments, comment] });
+    return comment;
+  }
+
+  async updateComment(userId: string, commentId: string, body: string): Promise<Comment> {
+    const check = validateCommentBody(body);
+    if (!check.valid) throw new Error(check.error);
+    const hub = await readLocalSocialHub();
+    const existing = hub.comments.find((c) => c.id === commentId && c.author_id === userId);
+    if (!existing) throw new Error('Commento non trovato o non modificabile.');
+    const updated: Comment = {
+      ...existing,
+      body: check.text,
+      updated_at: new Date().toISOString(),
+    };
+    await writeLocalSocialHub({
+      ...hub,
+      comments: hub.comments.map((c) => (c.id === commentId ? updated : c)),
+    });
+    return updated;
+  }
+
+  async deleteComment(userId: string, commentId: string): Promise<void> {
+    const hub = await readLocalSocialHub();
+    const existing = hub.comments.find((c) => c.id === commentId);
+    if (!existing) return;
+    const item = hub.sharedItems.find((i) => i.id === existing.shared_item_id);
+    if (existing.author_id !== userId && item?.owner_id !== userId) {
+      throw new Error('Non autorizzato a eliminare questo commento.');
+    }
+    await writeLocalSocialHub({
+      ...hub,
+      comments: hub.comments.filter((c) => c.id !== commentId),
+    });
+  }
+
+  async copySharedRecipe(
+    userId: string,
+    sharedItemId: string,
+    mutationId: string,
+  ): Promise<{
+    recipe_id: string;
+    ingredients_copied: number;
+    new_foods_created: number;
+    deduplicated: boolean;
+  }> {
+    const prev = await readAppliedMutation<{
+      recipe_id: string;
+      ingredients_copied: number;
+      new_foods_created: number;
+    }>(userId, mutationId);
+    if (prev) return { ...prev, deduplicated: true };
+
+    const hub = await readLocalSocialHub();
+    const item = hub.sharedItems.find((i) => i.id === sharedItemId);
+    const snap = hub.sharedRecipeItems.find((sri) => sri.shared_item_id === sharedItemId);
+    if (
+      !item ||
+      !snap ||
+      !canUserReadSharedItem({
+        viewerUserId: userId,
+        item,
+        ownerPrefs: hub.sharingPreferences.find((p) => p.user_id === item.owner_id),
+        friendships: hub.friendships,
+        blocks: hub.blocks,
+      })
+    ) {
+      throw new Error('Ricetta condivisa non accessibile o permesso revocato.');
+    }
+
+    const ds = await this.ensureDataset(userId);
+    const plan = buildSharedRecipeCopyPlan(snap, ds.foods);
+    const now = new Date().toISOString();
+
+    const createdFoods: Food[] = plan.newFoodsToCreate.map((ing) => ({
+      id: generateUuid(),
+      user_id: userId,
+      external_source_id: null,
+      name: ing.food_name,
+      unit: ing.unit,
+      kcal_per_100: ing.kcal_per_100,
+      protein_g_per_100: ing.protein_g_per_100,
+      carbohydrate_g_per_100: ing.carbohydrate_g_per_100,
+      fat_g_per_100: ing.fat_g_per_100,
+      fibre_g_per_100: ing.fibre_g_per_100,
+      package_price_eur: null,
+      package_usable_quantity: null,
+      edible_factor: null,
+      grams_per_piece: null,
+      density_g_per_ml: null,
+      category: ing.category || 'Altro',
+      brand: null,
+      store_name: null,
+      price_date: null,
+      notes: null,
+      macro_source: 'Copia ricetta condivisa',
+      price_source: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    }));
+
+    const allFoods = [...ds.foods, ...createdFoods];
+    const recipeId = generateUuid();
+    const newRecipe: Recipe = {
+      id: recipeId,
+      user_id: userId,
+      external_source_id: null,
+      name: snap.recipe_title,
+      category: snap.recipe_category,
+      servings: snap.servings,
+      is_manual_estimate: false,
+      manual_kcal: null,
+      manual_protein_g: null,
+      manual_carbohydrate_g: null,
+      manual_fat_g: null,
+      manual_fibre_g: null,
+      manual_estimated_cost_eur: null,
+      prep_minutes: snap.prep_minutes,
+      logistics_label: snap.logistics_label,
+      requires_fridge: snap.requires_fridge,
+      requires_microwave: snap.requires_microwave,
+      preparation_notes: snap.preparation_notes
+        ? `${snap.preparation_notes}\n(Copiata da ricetta condivisa)`
+        : 'Copiata da ricetta condivisa',
+      image_storage_path: null,
+      revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const newIngredients: RecipeIngredient[] = snap.ingredients_json.map((ing, idx) => {
+      const food = allFoods.find(
+        (f) =>
+          f.name.trim().toLowerCase() === ing.food_name.trim().toLowerCase() &&
+          f.unit === ing.unit,
+      )!;
+      return {
+        id: generateUuid(),
+        user_id: userId,
+        recipe_id: recipeId,
+        food_id: food.id,
+        quantity: ing.quantity,
+        unit: ing.unit,
+        prep_state: ing.prep_state,
+        sort_order: idx,
+        revision: 1,
+      };
+    });
+
+    await this.save(userId, {
+      ...ds,
+      foods: allFoods,
+      recipes: [...ds.recipes, newRecipe],
+      recipeIngredients: [...ds.recipeIngredients, ...newIngredients],
+    });
+
+    const result = {
+      recipe_id: recipeId,
+      ingredients_copied: newIngredients.length,
+      new_foods_created: createdFoods.length,
+    };
+    await recordAppliedMutation(userId, mutationId, 'copy_shared_recipe', result);
+    return { ...result, deduplicated: false };
   }
 }

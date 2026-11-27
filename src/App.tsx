@@ -9,8 +9,8 @@ import { WorkoutsPage } from './features/workouts/WorkoutsPage';
 import { BodyPage } from './features/body/BodyPage';
 import { DayPage } from './features/day/DayPage';
 import { DocumentsPage } from './features/documents/DocumentsPage';
+import { FriendsPage } from './features/friends/FriendsPage';
 import { ProfilePage } from './features/profile/ProfilePage';
-import { FriendsPage } from './features/placeholders/MilestonePages';
 
 function AppRoutes() {
   const { user, authLoading } = useApp();

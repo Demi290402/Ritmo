@@ -212,6 +212,7 @@ export interface MealLog {
   estimated_cost_eur_snapshot: number | null;
   is_estimate: boolean;
   notes: string | null;
+  photo_storage_path?: string | null;
   client_mutation_id: string | null;
   revision: number;
   items?: MealLogItem[];
@@ -646,5 +647,162 @@ export interface UserDataset {
   bodyPhotos: BodyPhoto[];
   dayTemplates: DayTemplate[];
   dayActivities: DayActivity[];
+  // M4
+  socialProfile: SocialProfile | null;
+  sharingPreferences: SharingPreferences;
+  friendRequests: FriendRequest[];
+  friendships: Friendship[];
+  blocks: UserBlock[];
+  sharedItems: SharedItem[];
+  sharedRecipeItems: SharedRecipeItem[];
+  reactions: Reaction[];
+  comments: Comment[];
   lastSyncedAt: string | null;
+}
+
+// =============================================================================
+// M4: PROFILO SOCIALE MINIMO, AMICI, CONDIVISIONI SELETTIVE E SCONTRINI
+// =============================================================================
+
+export type SharingCategory =
+  | 'workouts_pr'
+  | 'recipes_photos'
+  | 'consistency'
+  | 'weight_trend'
+  | 'weekly_plan';
+
+export interface SocialProfile {
+  user_id: string;
+  username: string;
+  normalized_username: string;
+  display_name: string;
+  avatar_storage_path: string | null;
+  friend_code: string;
+  friend_code_rotated_at: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SocialSearchResult {
+  user_id: string;
+  username: string;
+  display_name: string;
+}
+
+export interface SharingPreferences {
+  user_id: string;
+  share_workouts_pr: boolean;
+  share_recipes_photos: boolean;
+  share_consistency: boolean;
+  share_weight_trend: boolean;
+  share_weekly_plan: boolean;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type FriendRequestStatus = 'pending' | 'accepted' | 'rejected' | 'cancelled';
+
+export interface FriendRequest {
+  id: string;
+  requester_id: string;
+  recipient_id: string;
+  status: FriendRequestStatus;
+  via_code: string | null;
+  created_at: string;
+  updated_at: string;
+  other_username?: string;
+  other_display_name?: string;
+}
+
+export interface Friendship {
+  id: string;
+  user_low_id: string;
+  user_high_id: string;
+  created_by: string;
+  created_at: string;
+  friend_user_id?: string;
+  friend_username?: string;
+  friend_display_name?: string;
+}
+
+export interface UserBlock {
+  id: string;
+  blocker_id: string;
+  blocked_id: string;
+  created_at: string;
+  blocked_username?: string;
+  blocked_display_name?: string;
+}
+
+export interface SharedItem {
+  id: string;
+  owner_id: string;
+  owner_username?: string;
+  owner_display_name?: string;
+  category: SharingCategory;
+  title: string;
+  summary_text: string;
+  payload_json: Record<string, unknown>;
+  revoked_at: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedRecipeIngredientSnapshot {
+  food_name: string;
+  quantity: number;
+  unit: Unit;
+  prep_state: PrepState;
+  category: string;
+  kcal_per_100: number;
+  protein_g_per_100: number;
+  carbohydrate_g_per_100: number;
+  fat_g_per_100: number;
+  fibre_g_per_100: number;
+}
+
+export interface SharedRecipeItem {
+  id: string;
+  shared_item_id: string;
+  owner_id: string;
+  recipe_title: string;
+  recipe_category: string;
+  servings: number;
+  prep_minutes: number | null;
+  logistics_label: string;
+  requires_fridge: boolean;
+  requires_microwave: boolean;
+  preparation_notes: string | null;
+  totals_json: {
+    kcal: number;
+    protein_g: number;
+    carbohydrate_g: number;
+    fat_g: number;
+    fibre_g: number;
+    planned_cost_eur?: number | null;
+  };
+  ingredients_json: SharedRecipeIngredientSnapshot[];
+  created_at: string;
+}
+
+export interface Reaction {
+  id: string;
+  shared_item_id: string;
+  user_id: string;
+  reaction_type: 'applause';
+  created_at: string;
+}
+
+export interface Comment {
+  id: string;
+  shared_item_id: string;
+  author_id: string;
+  author_username?: string;
+  author_display_name?: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
 }

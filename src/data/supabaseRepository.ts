@@ -1,18 +1,27 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { addDays } from '../domain/dates';
 import { DEFAULT_DAY_CATEGORIES } from '../domain/day';
+import {
+  createDefaultSharingPreferences,
+  generateFriendCode,
+  validateCommentBody,
+  validateUsername,
+} from '../domain/social';
 import { normalizeExerciseName } from '../domain/workouts';
 import type {
   BodyMeasurement,
   BodyPhoto,
   CardioLog,
   CardioSegment,
+  Comment,
   DayActivity,
   DayTemplate,
   DayTemplateBlock,
   DocumentRecord,
   Exercise,
   Food,
+  FriendRequest,
+  Friendship,
   ImportJobRecord,
   MealLog,
   MealPlan,
@@ -24,10 +33,17 @@ import type {
   Profile,
   Purchase,
   PurchaseItem,
+  Reaction,
   Recipe,
   RecipeIngredient,
+  SharedItem,
+  SharedRecipeItem,
+  SharingPreferences,
+  SocialProfile,
+  SocialSearchResult,
   Store,
   Unit,
+  UserBlock,
   UserDataset,
   WaterEvent,
   WorkoutSession,
@@ -41,11 +57,14 @@ import {
   createEmptyUserDataset,
   DEFAULT_REMINDER_PREFERENCES,
   type AddExtraWorkoutSetInput,
+  type AiReceiptExtractionResult,
+  type ArchiveDocumentInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
   type LogBodyMeasurementInput,
   type LogCardioInput,
   type LogMealInput,
+  type PublishSharedItemInput,
   type RecordPurchaseInput,
   type RitmoRepository,
   type SaveMonthlyBudgetInput,
@@ -233,6 +252,29 @@ export class SupabaseRepository implements RitmoRepository {
           .eq('user_id', userId)
           .order('sort_order', { ascending: true })
           .order('created_at', { ascending: true }),
+      ]);
+
+      // Query M4 tolleranti nel caso in cui le migrazioni 0008/0009 non siano ancora state applicate sul DB remoto
+      const [
+        socialProfilesRes,
+        sharingPrefsRes,
+        friendReqsRes,
+        friendshipsRes,
+        blocksRes,
+        sharedItemsRes,
+        sharedRecipeItemsRes,
+        reactionsRes,
+        commentsRes,
+      ] = await Promise.all([
+        this.client.from('social_profiles').select('*'),
+        this.client.from('sharing_preferences').select('*').eq('user_id', userId).maybeSingle(),
+        this.client.from('friend_requests').select('*').order('created_at', { ascending: false }),
+        this.client.from('friendships').select('*').order('created_at', { ascending: false }),
+        this.client.from('blocks').select('*').eq('blocker_id', userId),
+        this.client.from('shared_items').select('*').order('created_at', { ascending: false }),
+        this.client.from('shared_recipe_items').select('*'),
+        this.client.from('reactions').select('*'),
+        this.client.from('comments').select('*').order('created_at', { ascending: true }),
       ]);
 
       const firstError = [
@@ -431,6 +473,49 @@ export class SupabaseRepository implements RitmoRepository {
           blocks_json: Array.isArray(r.blocks_json) ? (r.blocks_json as DayTemplateBlock[]) : [],
         })),
         dayActivities: (dayActivitiesRes.data ?? []) as DayActivity[],
+        ...(() => {
+          const allProfiles = (socialProfilesRes.data ?? []) as SocialProfile[];
+          const profByUid = new Map(allProfiles.map((p) => [p.user_id, p]));
+          const mySocialProfile = profByUid.get(userId) ?? null;
+          const myPrefs =
+            (sharingPrefsRes.data as SharingPreferences | null) ??
+            createDefaultSharingPreferences(userId);
+          const friendRequests: FriendRequest[] = ((friendReqsRes.data ?? []) as FriendRequest[]).map((r) => {
+            const otherId = r.requester_id === userId ? r.recipient_id : r.requester_id;
+            const other = profByUid.get(otherId);
+            return { ...r, other_username: other?.username, other_display_name: other?.display_name };
+          });
+          const friendships: Friendship[] = ((friendshipsRes.data ?? []) as Friendship[]).map((f) => {
+            const fid = f.user_low_id === userId ? f.user_high_id : f.user_low_id;
+            const fr = profByUid.get(fid);
+            return { ...f, friend_user_id: fid, friend_username: fr?.username, friend_display_name: fr?.display_name };
+          });
+          const blocks: UserBlock[] = ((blocksRes.data ?? []) as UserBlock[]).map((b) => {
+            const bl = profByUid.get(b.blocked_id);
+            return { ...b, blocked_username: bl?.username, blocked_display_name: bl?.display_name };
+          });
+          const sharedItems: SharedItem[] = ((sharedItemsRes.data ?? []) as SharedItem[]).map((si) => {
+            const ow = profByUid.get(si.owner_id);
+            return { ...si, owner_username: ow?.username, owner_display_name: ow?.display_name };
+          });
+          const sharedRecipeItems = (sharedRecipeItemsRes.data ?? []) as SharedRecipeItem[];
+          const reactions = (reactionsRes.data ?? []) as Reaction[];
+          const comments: Comment[] = ((commentsRes.data ?? []) as Comment[]).map((c) => {
+            const au = profByUid.get(c.author_id);
+            return { ...c, author_username: au?.username, author_display_name: au?.display_name };
+          });
+          return {
+            socialProfile: mySocialProfile,
+            sharingPreferences: myPrefs,
+            friendRequests,
+            friendships,
+            blocks,
+            sharedItems,
+            sharedRecipeItems,
+            reactions,
+            comments,
+          };
+        })(),
         lastSyncedAt: new Date().toISOString(),
       };
 
@@ -1787,5 +1872,457 @@ export class SupabaseRepository implements RitmoRepository {
         .eq('user_id', userId);
       if (error) throw error;
     }
+  }
+
+  // ===========================================================================
+  // M4: DOCUMENTI AVANZATI, FOTO RICETTE/PASTI, AI OPZIONALE E SOCIALE
+  // ===========================================================================
+
+  async archiveDocument(userId: string, input: ArchiveDocumentInput): Promise<DocumentRecord> {
+    const id = generateUuid();
+    let storagePath: string | null = null;
+    if (input.file_blob) {
+      const safeName = input.file_name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      storagePath = `${userId}/docs/${id}-${safeName}`;
+      const { error: upErr } = await this.client.storage
+        .from('ritmo-documents')
+        .upload(storagePath, input.file_blob, { contentType: input.mime_type, upsert: false });
+      if (upErr) throw upErr;
+    }
+
+    const { data, error } = await this.client
+      .from('documents')
+      .insert({
+        id,
+        user_id: userId,
+        file_name: input.file_name,
+        mime_type: input.mime_type,
+        size_bytes: input.size_bytes,
+        sha256_hex: input.sha256_hex,
+        storage_path: storagePath,
+        status: input.status,
+        destination: input.destination,
+        parser_version: input.parser_version,
+        metadata_json: input.metadata_json,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as DocumentRecord;
+  }
+
+  async updateDocumentMetadata(
+    userId: string,
+    documentId: string,
+    patch: { status?: DocumentRecord['status']; metadata_json?: Record<string, unknown> },
+  ): Promise<DocumentRecord> {
+    const { data, error } = await this.client
+      .from('documents')
+      .update(patch)
+      .eq('id', documentId)
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as DocumentRecord;
+  }
+
+  async getDocumentDownloadUrl(userId: string, storagePath: string): Promise<string | null> {
+    if (!storagePath.startsWith(`${userId}/`)) return null;
+    const { data, error } = await this.client.storage
+      .from('ritmo-documents')
+      .createSignedUrl(storagePath, 300);
+    if (error || !data?.signedUrl) return null;
+    return data.signedUrl;
+  }
+
+  async uploadRecipePhoto(
+    userId: string,
+    recipeId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string> {
+    const ext = fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const path = `${userId}/recipes/${recipeId}-${Date.now()}.${ext}`;
+    const { error: upErr } = await this.client.storage
+      .from('ritmo-media')
+      .upload(path, file, { contentType: mimeType, upsert: false });
+    if (upErr) throw upErr;
+
+    const { error } = await this.client
+      .from('recipes')
+      .update({ image_storage_path: path })
+      .eq('id', recipeId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    return path;
+  }
+
+  async removeRecipePhoto(userId: string, recipeId: string): Promise<void> {
+    const { data: rec } = await this.client
+      .from('recipes')
+      .select('image_storage_path')
+      .eq('id', recipeId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    const { error } = await this.client
+      .from('recipes')
+      .update({ image_storage_path: null })
+      .eq('id', recipeId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    if (rec?.image_storage_path) {
+      await this.client.storage.from('ritmo-media').remove([rec.image_storage_path]);
+    }
+  }
+
+  async uploadMealLogPhoto(
+    userId: string,
+    mealLogId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string> {
+    const ext = fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const path = `${userId}/meals/${mealLogId}-${Date.now()}.${ext}`;
+    const { error: upErr } = await this.client.storage
+      .from('ritmo-media')
+      .upload(path, file, { contentType: mimeType, upsert: false });
+    if (upErr) throw upErr;
+
+    const { error } = await this.client
+      .from('meal_logs')
+      .update({ photo_storage_path: path })
+      .eq('id', mealLogId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    return path;
+  }
+
+  async removeMealLogPhoto(userId: string, mealLogId: string): Promise<void> {
+    const { data: log } = await this.client
+      .from('meal_logs')
+      .select('photo_storage_path')
+      .eq('id', mealLogId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    const { error } = await this.client
+      .from('meal_logs')
+      .update({ photo_storage_path: null })
+      .eq('id', mealLogId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    if (log?.photo_storage_path) {
+      await this.client.storage.from('ritmo-media').remove([log.photo_storage_path]);
+    }
+  }
+
+  async getPrivateMediaUrl(userId: string, storagePath: string): Promise<string | null> {
+    return this.getBodyPhotoUrl(userId, storagePath);
+  }
+
+  async requestAiReceiptExtraction(
+    _userId: string,
+    documentId: string,
+  ): Promise<AiReceiptExtractionResult> {
+    try {
+      const { data, error } = await this.client.functions.invoke('ritmo-ai-extract', {
+        body: { document_id: documentId, extraction_kind: 'receipt' },
+      });
+      if (error) {
+        return {
+          ai_enabled: false,
+          error:
+            'Funzione AI server non attiva o non configurata: puoi verificare e inserire manualmente le righe dello scontrino.',
+        };
+      }
+      const res = data as Record<string, unknown>;
+      if (res.ai_enabled === false || res.error) {
+        return {
+          ai_enabled: false,
+          error: typeof res.error === 'string' ? res.error : 'Estrazione AI non disponibile.',
+        };
+      }
+      return {
+        ai_enabled: true,
+        cached: Boolean(res.cached),
+        model_used: typeof res.model_used === 'string' ? res.model_used : undefined,
+        extraction: res.extraction as AiReceiptExtractionResult['extraction'],
+      };
+    } catch {
+      return {
+        ai_enabled: false,
+        error: 'Endpoint AI non raggiungibile: verifica manualmente le righe dello scontrino.',
+      };
+    }
+  }
+
+  async upsertSocialProfile(
+    userId: string,
+    input: { username: string; display_name: string },
+  ): Promise<SocialProfile> {
+    const check = validateUsername(input.username);
+    if (!check.valid) throw new Error(check.error);
+
+    const { data: existing } = await this.client
+      .from('social_profiles')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    const { data, error } = await this.client
+      .from('social_profiles')
+      .upsert(
+        {
+          user_id: userId,
+          username: check.normalized,
+          normalized_username: check.normalized,
+          display_name: input.display_name.trim() || check.normalized,
+          friend_code: (existing as SocialProfile | null)?.friend_code ?? generateFriendCode(),
+        },
+        { onConflict: 'user_id' },
+      )
+      .select('*')
+      .single();
+    if (error) throw error;
+
+    await this.client
+      .from('sharing_preferences')
+      .upsert({ user_id: userId }, { onConflict: 'user_id', ignoreDuplicates: true });
+
+    return data as SocialProfile;
+  }
+
+  async rotateFriendCode(userId: string): Promise<SocialProfile> {
+    const { data, error } = await this.client
+      .from('social_profiles')
+      .update({
+        friend_code: generateFriendCode(),
+        friend_code_rotated_at: new Date().toISOString(),
+      })
+      .eq('user_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as SocialProfile;
+  }
+
+  async updateSharingPreferences(
+    userId: string,
+    patch: Partial<
+      Pick<
+        SharingPreferences,
+        | 'share_workouts_pr'
+        | 'share_recipes_photos'
+        | 'share_consistency'
+        | 'share_weight_trend'
+        | 'share_weekly_plan'
+      >
+    >,
+  ): Promise<SharingPreferences> {
+    const { data, error } = await this.client
+      .from('sharing_preferences')
+      .upsert({ user_id: userId, ...patch }, { onConflict: 'user_id' })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as SharingPreferences;
+  }
+
+  async searchSocialProfiles(_userId: string, query: string): Promise<SocialSearchResult[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const { data, error } = await this.client.rpc('ritmo_search_social_profiles', {
+      p_query: q,
+      p_limit: 15,
+    });
+    if (error) throw error;
+    return (data ?? []) as SocialSearchResult[];
+  }
+
+  async sendFriendRequestByUserId(userId: string, recipientUserId: string): Promise<FriendRequest> {
+    const { data, error } = await this.client
+      .from('friend_requests')
+      .insert({ requester_id: userId, recipient_id: recipientUserId, status: 'pending' })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as FriendRequest;
+  }
+
+  async sendFriendRequestByCode(_userId: string, friendCode: string): Promise<FriendRequest> {
+    const { data, error } = await this.client.rpc('ritmo_request_friend_by_code', {
+      p_friend_code: friendCode,
+    });
+    if (error) throw error;
+    const res = data as { request_id?: string; status: string };
+    if (!res.request_id) {
+      throw new Error('Siete già amici.');
+    }
+    const { data: row, error: rErr } = await this.client
+      .from('friend_requests')
+      .select('*')
+      .eq('id', res.request_id)
+      .single();
+    if (rErr) throw rErr;
+    return row as FriendRequest;
+  }
+
+  async respondFriendRequest(
+    _userId: string,
+    requestId: string,
+    action: 'accept' | 'reject' | 'cancel',
+  ): Promise<void> {
+    const { error } = await this.client.rpc('ritmo_respond_friend_request', {
+      p_request_id: requestId,
+      p_action: action,
+    });
+    if (error) throw error;
+  }
+
+  async removeFriendship(userId: string, otherUserId: string): Promise<void> {
+    const [low, high] = userId < otherUserId ? [userId, otherUserId] : [otherUserId, userId];
+    const { error } = await this.client
+      .from('friendships')
+      .delete()
+      .eq('user_low_id', low)
+      .eq('user_high_id', high);
+    if (error) throw error;
+  }
+
+  async blockUser(_userId: string, blockedUserId: string): Promise<void> {
+    const { error } = await this.client.rpc('ritmo_block_user', {
+      p_blocked_user_id: blockedUserId,
+    });
+    if (error) throw error;
+  }
+
+  async unblockUser(userId: string, blockedUserId: string): Promise<void> {
+    const { error } = await this.client
+      .from('blocks')
+      .delete()
+      .eq('blocker_id', userId)
+      .eq('blocked_id', blockedUserId);
+    if (error) throw error;
+  }
+
+  async publishSharedItem(userId: string, input: PublishSharedItemInput): Promise<SharedItem> {
+    const { data: item, error } = await this.client
+      .from('shared_items')
+      .insert({
+        owner_id: userId,
+        category: input.category,
+        title: input.title.trim(),
+        summary_text: input.summary_text.trim(),
+        payload_json: input.payload_json,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+
+    if (input.category === 'recipes_photos' && input.recipe_snapshot) {
+      const { error: sErr } = await this.client.from('shared_recipe_items').insert({
+        shared_item_id: (item as SharedItem).id,
+        owner_id: userId,
+        ...input.recipe_snapshot,
+      });
+      if (sErr) throw sErr;
+    }
+
+    return item as SharedItem;
+  }
+
+  async revokeSharedItem(userId: string, sharedItemId: string): Promise<void> {
+    const { error } = await this.client
+      .from('shared_items')
+      .update({ revoked_at: new Date().toISOString() })
+      .eq('id', sharedItemId)
+      .eq('owner_id', userId);
+    if (error) throw error;
+  }
+
+  async toggleReaction(userId: string, sharedItemId: string): Promise<{ active: boolean }> {
+    const { data: existing } = await this.client
+      .from('reactions')
+      .select('id')
+      .eq('shared_item_id', sharedItemId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (existing) {
+      const { error } = await this.client
+        .from('reactions')
+        .delete()
+        .eq('id', existing.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+      return { active: false };
+    }
+    const { error } = await this.client
+      .from('reactions')
+      .insert({ shared_item_id: sharedItemId, user_id: userId, reaction_type: 'applause' });
+    if (error) throw error;
+    return { active: true };
+  }
+
+  async addComment(userId: string, sharedItemId: string, body: string): Promise<Comment> {
+    const check = validateCommentBody(body);
+    if (!check.valid) throw new Error(check.error);
+    const { data, error } = await this.client
+      .from('comments')
+      .insert({ shared_item_id: sharedItemId, author_id: userId, body: check.text })
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as Comment;
+  }
+
+  async updateComment(userId: string, commentId: string, body: string): Promise<Comment> {
+    const check = validateCommentBody(body);
+    if (!check.valid) throw new Error(check.error);
+    const { data, error } = await this.client
+      .from('comments')
+      .update({ body: check.text })
+      .eq('id', commentId)
+      .eq('author_id', userId)
+      .select('*')
+      .single();
+    if (error) throw error;
+    return data as Comment;
+  }
+
+  async deleteComment(_userId: string, commentId: string): Promise<void> {
+    const { error } = await this.client.from('comments').delete().eq('id', commentId);
+    if (error) throw error;
+  }
+
+  async copySharedRecipe(
+    _userId: string,
+    sharedItemId: string,
+    mutationId: string,
+  ): Promise<{
+    recipe_id: string;
+    ingredients_copied: number;
+    new_foods_created: number;
+    deduplicated: boolean;
+  }> {
+    const { data, error } = await this.client.rpc('ritmo_copy_shared_recipe', {
+      p_shared_item_id: sharedItemId,
+      p_mutation_id: mutationId,
+    });
+    if (error) throw error;
+    const res = data as {
+      recipe_id: string;
+      ingredients_copied: number;
+      new_foods_created: number;
+      deduplicated?: boolean;
+    };
+    return {
+      recipe_id: res.recipe_id,
+      ingredients_copied: res.ingredients_copied,
+      new_foods_created: res.new_foods_created,
+      deduplicated: Boolean(res.deduplicated),
+    };
   }
 }

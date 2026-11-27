@@ -37,6 +37,7 @@ import {
 import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import type { Food, MealSlot, PlannedMeal, Recipe } from '../../domain/types';
 import { BottomSheet } from '../../components/BottomSheet';
+import { PrivateMediaImage } from '../../components/PrivateMediaImage';
 import { MealLogSheet, type MealLogSheetMode } from '../today/MealLogSheet';
 import { ShoppingTab } from '../shopping/ShoppingTab';
 import { FoodEditorSheet } from './FoodEditorSheet';
@@ -563,24 +564,35 @@ export function NutritionPage() {
                   <article key={rec.id} className="card stack-sm">
                     <div className="row-between" style={{ alignItems: 'flex-start' }}>
                       <div className="row" style={{ gap: 10, minWidth: 0 }}>
-                        {/* Placeholder neutro foto (nessuna immagine stock inventata; upload M4) */}
-                        <div
-                          aria-hidden="true"
-                          style={{
-                            width: 46,
-                            height: 46,
-                            borderRadius: 12,
-                            background: 'var(--surface-soft)',
-                            border: '1px solid var(--border)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: 'var(--text-muted)',
-                            flexShrink: 0,
-                          }}
-                        >
-                          <ImageIcon size={18} />
-                        </div>
+                        {rec.image_storage_path ? (
+                          <div style={{ width: 52, height: 52, flexShrink: 0 }}>
+                            <PrivateMediaImage
+                              storagePath={rec.image_storage_path}
+                              alt={`Foto ${rec.name}`}
+                              width={52}
+                              height={52}
+                              rounded={12}
+                            />
+                          </div>
+                        ) : (
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              width: 46,
+                              height: 46,
+                              borderRadius: 12,
+                              background: 'var(--surface-soft)',
+                              border: '1px solid var(--border)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              color: 'var(--text-muted)',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <ImageIcon size={18} />
+                          </div>
+                        )}
                         <div style={{ minWidth: 0 }}>
                           <div className="row-wrap" style={{ gap: 5 }}>
                             {rec.external_source_id && (

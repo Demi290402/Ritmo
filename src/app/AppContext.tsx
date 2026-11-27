@@ -12,16 +12,23 @@ import { computePantryBalances, pantryAvailableMap, type PantryFoodBalance } fro
 import type {
   BodyMeasurement,
   BodyPhoto,
+  Comment,
   DayActivity,
   DayTemplate,
   DayTemplateBlock,
+  DocumentRecord,
   Exercise,
   Food,
+  FriendRequest,
   NutritionTarget,
   PantryMovementReason,
   Profile,
   Recipe,
   RecipeIngredient,
+  SharedItem,
+  SharingPreferences,
+  SocialProfile,
+  SocialSearchResult,
   ThemePreference,
   Unit,
   UserDataset,
@@ -38,11 +45,14 @@ import { LocalSandboxRepository } from '../data/localSandboxRepository';
 import { SupabaseRepository } from '../data/supabaseRepository';
 import type {
   AddExtraWorkoutSetInput,
+  AiReceiptExtractionResult,
+  ArchiveDocumentInput,
   ConfirmExcelImportOptions,
   ConfirmExcelImportResult,
   LogBodyMeasurementInput,
   LogCardioInput,
   LogMealInput,
+  PublishSharedItemInput,
   RecordPurchaseInput,
   RitmoRepository,
   SaveMonthlyBudgetInput,
@@ -87,6 +97,12 @@ export const LOCAL_SANDBOX_ACCOUNTS: ActiveSessionUser[] = [
     id: 'local-user-b',
     email: 'utente-b@locale.ritmo',
     displayName: 'Utente B (locale)',
+    mode: 'local_sandbox',
+  },
+  {
+    id: 'local-user-c',
+    email: 'utente-c@locale.ritmo',
+    displayName: 'Utente C (non amico)',
     mode: 'local_sandbox',
   },
 ];
@@ -204,6 +220,55 @@ interface AppContextValue {
     replaceActivityId?: string | null,
   ) => Promise<void>;
   reorderDayActivities: (updates: Array<{ id: string; sort_order: number }>) => Promise<void>;
+  // M4: Documenti avanzati, foto ricette/pasti, AI opzionale e Sociale
+  archiveDocument: (input: ArchiveDocumentInput) => Promise<DocumentRecord>;
+  updateDocumentMetadata: (
+    documentId: string,
+    patch: { status?: DocumentRecord['status']; metadata_json?: Record<string, unknown> },
+  ) => Promise<DocumentRecord>;
+  getDocumentDownloadUrl: (storagePath: string) => Promise<string | null>;
+  uploadRecipePhoto: (recipeId: string, file: Blob, fileName: string, mimeType: string) => Promise<string>;
+  removeRecipePhoto: (recipeId: string) => Promise<void>;
+  uploadMealLogPhoto: (mealLogId: string, file: Blob, fileName: string, mimeType: string) => Promise<string>;
+  removeMealLogPhoto: (mealLogId: string) => Promise<void>;
+  getPrivateMediaUrl: (storagePath: string) => Promise<string | null>;
+  requestAiReceiptExtraction: (documentId: string) => Promise<AiReceiptExtractionResult>;
+  upsertSocialProfile: (input: { username: string; display_name: string }) => Promise<SocialProfile>;
+  rotateFriendCode: () => Promise<SocialProfile>;
+  updateSharingPreferences: (
+    patch: Partial<
+      Pick<
+        SharingPreferences,
+        | 'share_workouts_pr'
+        | 'share_recipes_photos'
+        | 'share_consistency'
+        | 'share_weight_trend'
+        | 'share_weekly_plan'
+      >
+    >,
+  ) => Promise<void>;
+  searchSocialProfiles: (query: string) => Promise<SocialSearchResult[]>;
+  sendFriendRequestByUserId: (recipientUserId: string) => Promise<FriendRequest>;
+  sendFriendRequestByCode: (friendCode: string) => Promise<FriendRequest>;
+  respondFriendRequest: (requestId: string, action: 'accept' | 'reject' | 'cancel') => Promise<void>;
+  removeFriendship: (otherUserId: string) => Promise<void>;
+  blockUser: (blockedUserId: string) => Promise<void>;
+  unblockUser: (blockedUserId: string) => Promise<void>;
+  publishSharedItem: (input: PublishSharedItemInput) => Promise<SharedItem>;
+  revokeSharedItem: (sharedItemId: string) => Promise<void>;
+  toggleReaction: (sharedItemId: string) => Promise<{ active: boolean }>;
+  addComment: (sharedItemId: string, body: string) => Promise<Comment>;
+  updateComment: (commentId: string, body: string) => Promise<Comment>;
+  deleteComment: (commentId: string) => Promise<void>;
+  copySharedRecipe: (
+    sharedItemId: string,
+    mutationId?: string,
+  ) => Promise<{
+    recipe_id: string;
+    ingredients_copied: number;
+    new_foods_created: number;
+    deduplicated: boolean;
+  }>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -993,6 +1058,261 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  // M4 callbacks
+  const archiveDocument = useCallback(
+    async (input: ArchiveDocumentInput) => {
+      const u = requireUser();
+      const doc = await activeRepo.archiveDocument(u.id, input);
+      await refreshDataset();
+      return doc;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updateDocumentMetadata = useCallback(
+    async (
+      documentId: string,
+      patch: { status?: DocumentRecord['status']; metadata_json?: Record<string, unknown> },
+    ) => {
+      const u = requireUser();
+      const doc = await activeRepo.updateDocumentMetadata(u.id, documentId, patch);
+      await refreshDataset();
+      return doc;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const getDocumentDownloadUrl = useCallback(
+    async (storagePath: string) => {
+      const u = requireUser();
+      return activeRepo.getDocumentDownloadUrl(u.id, storagePath);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const uploadRecipePhoto = useCallback(
+    async (recipeId: string, file: Blob, fileName: string, mimeType: string) => {
+      const u = requireUser();
+      const path = await activeRepo.uploadRecipePhoto(u.id, recipeId, file, fileName, mimeType);
+      await refreshDataset();
+      return path;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const removeRecipePhoto = useCallback(
+    async (recipeId: string) => {
+      const u = requireUser();
+      await activeRepo.removeRecipePhoto(u.id, recipeId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const uploadMealLogPhoto = useCallback(
+    async (mealLogId: string, file: Blob, fileName: string, mimeType: string) => {
+      const u = requireUser();
+      const path = await activeRepo.uploadMealLogPhoto(u.id, mealLogId, file, fileName, mimeType);
+      await refreshDataset();
+      return path;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const removeMealLogPhoto = useCallback(
+    async (mealLogId: string) => {
+      const u = requireUser();
+      await activeRepo.removeMealLogPhoto(u.id, mealLogId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const getPrivateMediaUrl = useCallback(
+    async (storagePath: string) => {
+      const u = requireUser();
+      return activeRepo.getPrivateMediaUrl(u.id, storagePath);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const requestAiReceiptExtraction = useCallback(
+    async (documentId: string) => {
+      const u = requireUser();
+      return activeRepo.requestAiReceiptExtraction(u.id, documentId);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const upsertSocialProfile = useCallback(
+    async (input: { username: string; display_name: string }) => {
+      const u = requireUser();
+      const prof = await activeRepo.upsertSocialProfile(u.id, input);
+      await refreshDataset();
+      return prof;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const rotateFriendCode = useCallback(async () => {
+    const u = requireUser();
+    const prof = await activeRepo.rotateFriendCode(u.id);
+    await refreshDataset();
+    return prof;
+  }, [requireUser, activeRepo, refreshDataset]);
+
+  const updateSharingPreferences = useCallback(
+    async (
+      patch: Partial<
+        Pick<
+          SharingPreferences,
+          | 'share_workouts_pr'
+          | 'share_recipes_photos'
+          | 'share_consistency'
+          | 'share_weight_trend'
+          | 'share_weekly_plan'
+        >
+      >,
+    ) => {
+      const u = requireUser();
+      await activeRepo.updateSharingPreferences(u.id, patch);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const searchSocialProfiles = useCallback(
+    async (query: string) => {
+      const u = requireUser();
+      return activeRepo.searchSocialProfiles(u.id, query);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const sendFriendRequestByUserId = useCallback(
+    async (recipientUserId: string) => {
+      const u = requireUser();
+      const req = await activeRepo.sendFriendRequestByUserId(u.id, recipientUserId);
+      await refreshDataset();
+      return req;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const sendFriendRequestByCode = useCallback(
+    async (friendCode: string) => {
+      const u = requireUser();
+      const req = await activeRepo.sendFriendRequestByCode(u.id, friendCode);
+      await refreshDataset();
+      return req;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const respondFriendRequest = useCallback(
+    async (requestId: string, action: 'accept' | 'reject' | 'cancel') => {
+      const u = requireUser();
+      await activeRepo.respondFriendRequest(u.id, requestId, action);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const removeFriendship = useCallback(
+    async (otherUserId: string) => {
+      const u = requireUser();
+      await activeRepo.removeFriendship(u.id, otherUserId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const blockUser = useCallback(
+    async (blockedUserId: string) => {
+      const u = requireUser();
+      await activeRepo.blockUser(u.id, blockedUserId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const unblockUser = useCallback(
+    async (blockedUserId: string) => {
+      const u = requireUser();
+      await activeRepo.unblockUser(u.id, blockedUserId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const publishSharedItem = useCallback(
+    async (input: PublishSharedItemInput) => {
+      const u = requireUser();
+      const item = await activeRepo.publishSharedItem(u.id, input);
+      await refreshDataset();
+      return item;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const revokeSharedItem = useCallback(
+    async (sharedItemId: string) => {
+      const u = requireUser();
+      await activeRepo.revokeSharedItem(u.id, sharedItemId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const toggleReaction = useCallback(
+    async (sharedItemId: string) => {
+      const u = requireUser();
+      const res = await activeRepo.toggleReaction(u.id, sharedItemId);
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const addComment = useCallback(
+    async (sharedItemId: string, body: string) => {
+      const u = requireUser();
+      const c = await activeRepo.addComment(u.id, sharedItemId, body);
+      await refreshDataset();
+      return c;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const updateComment = useCallback(
+    async (commentId: string, body: string) => {
+      const u = requireUser();
+      const c = await activeRepo.updateComment(u.id, commentId, body);
+      await refreshDataset();
+      return c;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteComment = useCallback(
+    async (commentId: string) => {
+      const u = requireUser();
+      await activeRepo.deleteComment(u.id, commentId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const copySharedRecipe = useCallback(
+    async (sharedItemId: string, mutationId?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.copySharedRecipe(u.id, sharedItemId, mutationId ?? generateUuid());
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
   const value: AppContextValue = {
     user,
     authLoading,
@@ -1068,6 +1388,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     deleteDayActivity,
     setDayActivityPriority,
     reorderDayActivities,
+    archiveDocument,
+    updateDocumentMetadata,
+    getDocumentDownloadUrl,
+    uploadRecipePhoto,
+    removeRecipePhoto,
+    uploadMealLogPhoto,
+    removeMealLogPhoto,
+    getPrivateMediaUrl,
+    requestAiReceiptExtraction,
+    upsertSocialProfile,
+    rotateFriendCode,
+    updateSharingPreferences,
+    searchSocialProfiles,
+    sendFriendRequestByUserId,
+    sendFriendRequestByCode,
+    respondFriendRequest,
+    removeFriendship,
+    blockUser,
+    unblockUser,
+    publishSharedItem,
+    revokeSharedItem,
+    toggleReaction,
+    addComment,
+    updateComment,
+    deleteComment,
+    copySharedRecipe,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

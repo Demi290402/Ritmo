@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Camera, Trash2 } from 'lucide-react';
 import { BottomSheet } from '../../components/BottomSheet';
+import { PrivateMediaImage } from '../../components/PrivateMediaImage';
 import { useApp } from '../../app/AppContext';
 import { computeIngredientTotals, computeRecipeTotals } from '../../domain/nutrition';
 import { formatEuro, formatGrams, formatKcal } from '../../domain/format';
@@ -26,8 +28,33 @@ export function MealLogSheet({ mode, onClose }: MealLogSheetProps) {
     ingredientsByRecipeId,
     logMeal,
     updateMealLog,
+    uploadMealLogPhoto,
+    removeMealLogPhoto,
     showToast,
   } = useApp();
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+
+  async function handleMealPhotoChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || mode?.kind !== 'edit_log') return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      showToast('Usa JPG, PNG o WebP per la foto del pasto.', 'error');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('Foto troppo grande (max 10 MB).', 'error');
+      return;
+    }
+    setUploadingPhoto(true);
+    try {
+      await uploadMealLogPhoto(mode.mealLog.id, file, file.name, file.type);
+      showToast('Foto del pasto salvata (separata dalla foto della ricetta).');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore caricamento foto pasto.', 'error');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  }
 
   const [tab, setTab] = useState<FreeTab>('recipe');
   const [slotType, setSlotType] = useState<MealSlot>('pranzo');
@@ -743,6 +770,50 @@ export function MealLogSheet({ mode, onClose }: MealLogSheetProps) {
             onChange={(e) => setNotes(e.target.value)}
           />
         </div>
+
+        {/* Foto privata del singolo pasto consumato (distinta dalla foto della ricetta, SPEC §5) */}
+        {mode.kind === 'edit_log' && tab !== 'skip' && (
+          <div className="card card-strong stack-xs" style={{ padding: 12, borderRadius: 12 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: '0.84rem' }}>Foto di questo pasto consumato</strong>
+              <span className="badge">Privata · Solo questo pasto</span>
+            </div>
+            <PrivateMediaImage
+              storagePath={
+                (dataset?.mealLogs ?? []).find((l) => l.id === mode.mealLog.id)?.photo_storage_path
+              }
+              alt={`Foto pasto ${mode.mealLog.title_snapshot}`}
+              height={130}
+              showNeutralPlaceholder
+            />
+            <div className="row-wrap" style={{ gap: 6 }}>
+              <input
+                id="ml-photo-input"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="sr-only"
+                onChange={(e) => void handleMealPhotoChange(e)}
+              />
+              <label htmlFor="ml-photo-input" className="btn btn-soft btn-sm" style={{ cursor: 'pointer' }}>
+                <Camera size={14} /> {uploadingPhoto ? 'Caricamento...' : 'Carica foto pasto'}
+              </label>
+              {(dataset?.mealLogs ?? []).find((l) => l.id === mode.mealLog.id)?.photo_storage_path && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ color: 'var(--danger)' }}
+                  onClick={() =>
+                    void removeMealLogPhoto(mode.mealLog.id).then(() =>
+                      showToast('Foto del pasto rimossa.'),
+                    )
+                  }
+                >
+                  <Trash2 size={14} /> Rimuovi foto
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
           <button type="button" className="btn btn-ghost" onClick={onClose}>

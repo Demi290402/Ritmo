@@ -39,6 +39,7 @@ import { computeSessionSummary } from '../../domain/workouts';
 import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import { generateUuid } from '../../offline/idbStore';
 import type { PlannedMeal } from '../../domain/types';
+import { PrivateMediaImage } from '../../components/PrivateMediaImage';
 import { MealLogSheet, type MealLogSheetMode } from './MealLogSheet';
 import { WaterCard } from './WaterCard';
 
@@ -755,6 +756,14 @@ export function TodayPage() {
                         </span>
                         {log.servings !== 1 && <span>{formatNumber(log.servings, 2)}×</span>}
                       </div>
+                    )}
+
+                    {log.photo_storage_path && (
+                      <PrivateMediaImage
+                        storagePath={log.photo_storage_path}
+                        alt={`Foto pasto ${log.title_snapshot}`}
+                        height={120}
+                      />
                     )}
 
                     {log.planned_meal_id && log.status === 'consumed' && !log.is_extra_portion && (

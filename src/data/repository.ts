@@ -6,6 +6,7 @@ import type {
   CardioActivityType,
   CardioLog,
   CardioSegment,
+  Comment,
   DayActivity,
   DayActivityStatus,
   DayTemplate,
@@ -16,6 +17,7 @@ import type {
   Exercise,
   ExerciseLoadType,
   Food,
+  FriendRequest,
   MealLog,
   MealLogItem,
   MealLogSourceKind,
@@ -35,6 +37,12 @@ import type {
   Recipe,
   RecipeIngredient,
   ReminderPreferences,
+  SharedItem,
+  SharedRecipeIngredientSnapshot,
+  SharingCategory,
+  SharingPreferences,
+  SocialProfile,
+  SocialSearchResult,
   Unit,
   UserDataset,
   WaterEvent,
@@ -47,6 +55,7 @@ import type {
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import { DEFAULT_TIMEZONE } from '../domain/dates';
 import { DEFAULT_DAY_CATEGORIES } from '../domain/day';
+import { createDefaultSharingPreferences } from '../domain/social';
 
 export interface ConfirmExcelImportOptions {
   weekStartDate: string; // YYYY-MM-DD (Lunedì scelto dall'utente)
@@ -167,6 +176,7 @@ export interface UpdateMealLogPatch {
   estimated_cost_eur_snapshot?: number | null;
   is_estimate?: boolean;
   notes?: string | null;
+  photo_storage_path?: string | null;
 }
 
 export interface SaveTargetInput {
@@ -386,6 +396,67 @@ export interface UpsertDayActivityInput {
   sort_order?: number;
   recurrence_rule?: string | null;
   notes?: string | null;
+}
+
+// M4 Inputs — Documenti avanzati, foto ricette/pasti, AI opzionale e Sociale
+export interface ArchiveDocumentInput {
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256_hex: string;
+  status: DocumentRecord['status'];
+  destination: string;
+  parser_version: string | null;
+  metadata_json: Record<string, unknown>;
+  file_blob?: Blob | null;
+}
+
+export interface AiReceiptExtractionResult {
+  ai_enabled: boolean;
+  cached?: boolean;
+  model_used?: string;
+  error?: string;
+  extraction?: {
+    store_name: string | null;
+    purchase_date: string | null;
+    document_total_eur: number | null;
+    ambiguous_fields: string[];
+    lines: Array<{
+      original_description: string;
+      quantity: number | null;
+      unit: 'g' | 'ml' | 'pz' | null;
+      unit_price_eur: number | null;
+      line_total_eur: number;
+      is_discount_or_refund: boolean;
+      ambiguous_fields: string[];
+    }>;
+  };
+}
+
+export interface PublishSharedItemInput {
+  category: SharingCategory;
+  title: string;
+  summary_text: string;
+  payload_json: Record<string, unknown>;
+  recipe_snapshot?: {
+    recipe_title: string;
+    recipe_category: string;
+    servings: number;
+    prep_minutes: number | null;
+    logistics_label: string;
+    requires_fridge: boolean;
+    requires_microwave: boolean;
+    preparation_notes: string | null;
+    totals_json: {
+      kcal: number;
+      protein_g: number;
+      carbohydrate_g: number;
+      fat_g: number;
+      fibre_g: number;
+      planned_cost_eur?: number | null;
+    };
+    ingredients_json: SharedRecipeIngredientSnapshot[];
+  } | null;
 }
 
 export const DEFAULT_REMINDER_PREFERENCES: ReminderPreferences = {
@@ -639,6 +710,102 @@ export interface RitmoRepository {
     userId: string,
     updates: Array<{ id: string; sort_order: number }>,
   ): Promise<void>;
+
+  // M4: Archivio documenti avanzato, foto ricette/pasti e AI opzionale
+  archiveDocument(userId: string, input: ArchiveDocumentInput): Promise<DocumentRecord>;
+
+  updateDocumentMetadata(
+    userId: string,
+    documentId: string,
+    patch: { status?: DocumentRecord['status']; metadata_json?: Record<string, unknown> },
+  ): Promise<DocumentRecord>;
+
+  getDocumentDownloadUrl(userId: string, storagePath: string): Promise<string | null>;
+
+  uploadRecipePhoto(
+    userId: string,
+    recipeId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string>;
+
+  removeRecipePhoto(userId: string, recipeId: string): Promise<void>;
+
+  uploadMealLogPhoto(
+    userId: string,
+    mealLogId: string,
+    file: Blob,
+    fileName: string,
+    mimeType: string,
+  ): Promise<string>;
+
+  removeMealLogPhoto(userId: string, mealLogId: string): Promise<void>;
+
+  getPrivateMediaUrl(userId: string, storagePath: string): Promise<string | null>;
+
+  requestAiReceiptExtraction(
+    userId: string,
+    documentId: string,
+  ): Promise<AiReceiptExtractionResult>;
+
+  // M4: Sociale (profilo minimo, inviti, amicizie, blocchi, 5 switch, feed, applausi, commenti, copia ricetta)
+  upsertSocialProfile(
+    userId: string,
+    input: { username: string; display_name: string },
+  ): Promise<SocialProfile>;
+
+  rotateFriendCode(userId: string): Promise<SocialProfile>;
+
+  updateSharingPreferences(
+    userId: string,
+    patch: Partial<
+      Pick<
+        SharingPreferences,
+        | 'share_workouts_pr'
+        | 'share_recipes_photos'
+        | 'share_consistency'
+        | 'share_weight_trend'
+        | 'share_weekly_plan'
+      >
+    >,
+  ): Promise<SharingPreferences>;
+
+  searchSocialProfiles(userId: string, query: string): Promise<SocialSearchResult[]>;
+
+  sendFriendRequestByUserId(userId: string, recipientUserId: string): Promise<FriendRequest>;
+
+  sendFriendRequestByCode(userId: string, friendCode: string): Promise<FriendRequest>;
+
+  respondFriendRequest(
+    userId: string,
+    requestId: string,
+    action: 'accept' | 'reject' | 'cancel',
+  ): Promise<void>;
+
+  removeFriendship(userId: string, otherUserId: string): Promise<void>;
+
+  blockUser(userId: string, blockedUserId: string): Promise<void>;
+
+  unblockUser(userId: string, blockedUserId: string): Promise<void>;
+
+  publishSharedItem(userId: string, input: PublishSharedItemInput): Promise<SharedItem>;
+
+  revokeSharedItem(userId: string, sharedItemId: string): Promise<void>;
+
+  toggleReaction(userId: string, sharedItemId: string): Promise<{ active: boolean }>;
+
+  addComment(userId: string, sharedItemId: string, body: string): Promise<Comment>;
+
+  updateComment(userId: string, commentId: string, body: string): Promise<Comment>;
+
+  deleteComment(userId: string, commentId: string): Promise<void>;
+
+  copySharedRecipe(
+    userId: string,
+    sharedItemId: string,
+    mutationId: string,
+  ): Promise<{ recipe_id: string; ingredients_copied: number; new_foods_created: number; deduplicated: boolean }>;
 }
 
 export function createEmptyUserDataset(userId: string, displayName = ''): UserDataset {
@@ -685,6 +852,15 @@ export function createEmptyUserDataset(userId: string, displayName = ''): UserDa
     bodyPhotos: [],
     dayTemplates: [],
     dayActivities: [],
+    socialProfile: null,
+    sharingPreferences: createDefaultSharingPreferences(userId),
+    friendRequests: [],
+    friendships: [],
+    blocks: [],
+    sharedItems: [],
+    sharedRecipeItems: [],
+    reactions: [],
+    comments: [],
     lastSyncedAt: now,
   };
 }

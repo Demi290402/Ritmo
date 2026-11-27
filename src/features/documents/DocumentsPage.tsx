@@ -2,10 +2,13 @@ import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  Camera,
   CheckCircle2,
+  Download,
   FileSpreadsheet,
   FileText,
   Info,
+  ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -13,7 +16,13 @@ import { useApp } from '../../app/AppContext';
 import { getMondayOfWeek } from '../../domain/dates';
 import { formatEuro, formatFileSize, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import { parseExcelMealPlan, type ExcelImportPreview } from '../../import/excelPlanParser';
+import {
+  parseGenericDocument,
+  type ParsedDocumentPreview,
+} from '../../import/documentParser';
 import { generateUuid } from '../../offline/idbStore';
+import type { DocumentRecord } from '../../domain/types';
+import { ReceiptVerifySheet } from '../shopping/ReceiptVerifySheet';
 
 export function DocumentsPage() {
   const {
@@ -21,7 +30,11 @@ export function DocumentsPage() {
     todayIso,
     confirmExcelImport,
     cancelExcelImport,
+    archiveDocument,
+    getDocumentDownloadUrl,
     deleteDocument,
+    saveTarget,
+    upsertFood,
     showToast,
   } = useApp();
   const navigate = useNavigate();
@@ -29,11 +42,21 @@ export function DocumentsPage() {
 
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<ExcelImportPreview | null>(null);
+
+  // Anteprima Excel (M1, intatta)
+  const [excelPreview, setExcelPreview] = useState<ExcelImportPreview | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [confirmMutationId, setConfirmMutationId] = useState<string>(() => generateUuid());
 
-  // Opzioni esplicite prima della conferma
+  // Anteprima documenti generici M4 (PDF guida, PDF scansione, DOCX, CSV, TXT, JSON, HEIC, non supportati)
+  const [genericPreview, setGenericPreview] = useState<ParsedDocumentPreview | null>(null);
+
+  // Scontrino fotografato sheet
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  const [receiptFile, setReceiptFile] = useState<File | null>(null);
+  const [receiptDoc, setReceiptDoc] = useState<DocumentRecord | null>(null);
+
+  // Opzioni Excel / PDF Guida prima della conferma
   const [weekStartDate, setWeekStartDate] = useState(() => getMondayOfWeek(todayIso));
   const [importCatalog, setImportCatalog] = useState(true);
   const [importPlan, setImportPlan] = useState(true);
@@ -44,77 +67,85 @@ export function DocumentsPage() {
   const [targetFat, setTargetFat] = useState('');
   const [targetFibre, setTargetFibre] = useState('');
   const [targetValidFrom, setTargetValidFrom] = useState(todayIso);
+  const [importCsvFoods, setImportCsvFoods] = useState(false);
   const [confirming, setConfirming] = useState(false);
 
   const documents = dataset?.documents ?? [];
 
-  // Rilevazione deduplicazione per utente (hash file + versione parser)
   const existingDuplicateDoc = useMemo(() => {
-    if (!preview) return null;
-    return (
-      documents.find(
-        (d) =>
-          d.sha256_hex === preview.sha256_hex &&
-          d.parser_version === preview.parser_version &&
-          d.status === 'confirmed',
-      ) ?? null
-    );
-  }, [preview, documents]);
+    const sha = excelPreview?.sha256_hex ?? genericPreview?.sha256_hex ?? null;
+    if (!sha) return null;
+    return documents.find((d) => d.sha256_hex === sha && d.status === 'confirmed') ?? null;
+  }, [excelPreview, genericPreview, documents]);
 
   async function handleFileSelection(file: File | null) {
     if (!file) return;
     setParseError(null);
-    setPreview(null);
+    setExcelPreview(null);
+    setGenericPreview(null);
     setSelectedFile(null);
 
-    if (!file.name.toLowerCase().endsWith('.xlsx')) {
-      setParseError(
-        'In M1 l’importazione strutturata supporta i file Excel (.xlsx). PDF, DOCX, CSV e scontrini fotografati verranno attivati in M4.',
-      );
-      return;
-    }
-
+    const lowerName = file.name.toLowerCase();
     setParsing(true);
     try {
       const buf = await file.arrayBuffer();
-      const parsed = await parseExcelMealPlan(buf, file.name);
-      setPreview(parsed);
-      setSelectedFile(file);
-      setConfirmMutationId(generateUuid());
-      setImportCatalog(true);
-      setImportPlan(parsed.counts.planned_meal_occurrences > 0);
-      setApplyGuideTarget(false); // Sempre opt-in esplicito (I09)
-      if (parsed.guide) {
-        setTargetKcal(
-          String(
-            Math.round(parsed.guide.proposed_kcal ?? parsed.guide.menu_average_kcal),
-          ),
-        );
-        setTargetProtein(String(Math.round(parsed.guide.menu_average_protein_g)));
-        setTargetCarbs(String(Math.round(parsed.guide.menu_average_carbohydrate_g)));
-        setTargetFat(String(Math.round(parsed.guide.menu_average_fat_g)));
-        setTargetFibre(String(Math.round(parsed.guide.menu_average_fibre_g)));
+
+      // 1. Excel (.xlsx) -> parser strutturato deterministico M1 (I01–I13 intatti!)
+      if (lowerName.endsWith('.xlsx')) {
+        const parsed = await parseExcelMealPlan(buf, file.name);
+        setExcelPreview(parsed);
+        setSelectedFile(file);
+        setConfirmMutationId(generateUuid());
+        setImportCatalog(true);
+        setImportPlan(parsed.counts.planned_meal_occurrences > 0);
+        setApplyGuideTarget(false);
+        if (parsed.guide) {
+          setTargetKcal(
+            String(Math.round(parsed.guide.proposed_kcal ?? parsed.guide.menu_average_kcal)),
+          );
+          setTargetProtein(String(Math.round(parsed.guide.menu_average_protein_g)));
+          setTargetCarbs(String(Math.round(parsed.guide.menu_average_carbohydrate_g)));
+          setTargetFat(String(Math.round(parsed.guide.menu_average_fat_g)));
+          setTargetFibre(String(Math.round(parsed.guide.menu_average_fibre_g)));
+        }
+        setTargetValidFrom(todayIso);
+        return;
       }
-      setTargetValidFrom(todayIso);
+
+      // 2. Tutti gli altri formati (PDF, DOCX, CSV, TXT, MD, JSON, immagini, HEIC, altri)
+      const parsedDoc = await parseGenericDocument(buf, file.name, file.type);
+      setGenericPreview(parsedDoc);
+      setSelectedFile(file);
+      setApplyGuideTarget(false); // Sempre opt-in esplicito (F01)
+      setImportCsvFoods(false);
+
+      if (parsedDoc.pdf_guide) {
+        const pt = parsedDoc.pdf_guide.proposedTargets;
+        setTargetKcal(pt.kcal !== null ? String(pt.kcal) : '');
+        setTargetProtein(pt.protein_g !== null ? String(pt.protein_g) : '');
+        setTargetCarbs(pt.carbohydrate_g !== null ? String(pt.carbohydrate_g) : '');
+        setTargetFat(pt.fat_g !== null ? String(pt.fat_g) : '');
+        setTargetFibre(pt.fibre_g !== null ? String(pt.fibre_g) : '');
+        setTargetValidFrom(todayIso);
+      }
     } catch (err) {
-      setParseError(err instanceof Error ? err.message : 'Errore nella lettura del file Excel.');
+      setParseError(err instanceof Error ? err.message : 'Errore nella lettura del documento.');
     } finally {
       setParsing(false);
     }
   }
 
-  async function handleConfirm() {
-    if (!preview || confirming) return;
+  async function handleConfirmExcel() {
+    if (!excelPreview || confirming) return;
     setConfirming(true);
     try {
       const parseNum = (s: string) => {
         const v = Number(s.replace(',', '.'));
         return s.trim() === '' || !Number.isFinite(v) ? null : v;
       };
-
       const normalizedMonday = getMondayOfWeek(weekStartDate);
       const res = await confirmExcelImport(
-        preview,
+        excelPreview,
         {
           weekStartDate: normalizedMonday,
           importCatalog,
@@ -129,10 +160,10 @@ export function DocumentsPage() {
                 fibre_g: parseNum(targetFibre),
                 water_ml: null,
                 valid_from: targetValidFrom,
-                notes: `Proposta dal foglio Guida (${preview.file_name})`,
+                notes: `Proposta dal foglio Guida (${excelPreview.file_name})`,
               }
             : undefined,
-          planName: `Piano da ${preview.file_name.replace(/\.xlsx$/i, '')}`,
+          planName: `Piano da ${excelPreview.file_name.replace(/\.xlsx$/i, '')}`,
           originalFile: selectedFile,
         },
         confirmMutationId,
@@ -141,7 +172,7 @@ export function DocumentsPage() {
       showToast(
         `Import confermato: ${res.foods_count} alimenti, ${res.recipes_count} ricette, ${res.planned_meals_count} pasti previsti (0 consumati).`,
       );
-      setPreview(null);
+      setExcelPreview(null);
       setSelectedFile(null);
       navigate('/alimentazione');
     } catch (err) {
@@ -151,48 +182,165 @@ export function DocumentsPage() {
     }
   }
 
-  async function handleCancelPreview() {
-    if (!preview) return;
+  async function handleConfirmGenericDocument() {
+    if (!genericPreview || confirming) return;
+    setConfirming(true);
     try {
-      await cancelExcelImport(preview);
+      const parseNum = (s: string) => {
+        const v = Number(s.replace(',', '.'));
+        return s.trim() === '' || !Number.isFinite(v) ? null : v;
+      };
+
+      let targetApplied = false;
+      if (applyGuideTarget && genericPreview.pdf_guide) {
+        await saveTarget({
+          valid_from: targetValidFrom,
+          kcal: parseNum(targetKcal),
+          protein_g: parseNum(targetProtein),
+          carbohydrate_g: parseNum(targetCarbs),
+          fat_g: parseNum(targetFat),
+          fibre_g: parseNum(targetFibre),
+          water_ml: null,
+          source_kind: genericPreview.kind === 'pdf_text' ? 'pdf_guide' : 'manual',
+          notes: `Target confermati da ${genericPreview.file_name} (${genericPreview.pdf_guide.proposedTargets.kcalSource ?? 'documento'})`,
+        });
+        targetApplied = true;
+      }
+
+      let csvImportedCount = 0;
+      if (importCsvFoods && genericPreview.csv_food_candidates?.length) {
+        for (const cand of genericPreview.csv_food_candidates) {
+          await upsertFood({
+            name: cand.name,
+            unit: cand.unit,
+            kcal_per_100: cand.kcal_per_100,
+            protein_g_per_100: cand.protein_g_per_100,
+            carbohydrate_g_per_100: cand.carbohydrate_g_per_100,
+            fat_g_per_100: cand.fat_g_per_100,
+            fibre_g_per_100: cand.fibre_g_per_100,
+            package_price_eur: cand.package_price_eur,
+            package_usable_quantity: cand.package_usable_quantity,
+            category: cand.category,
+            macro_source: `CSV ${genericPreview.file_name} (R${cand.rowNumber})`,
+          });
+          csvImportedCount += 1;
+        }
+      }
+
+      await archiveDocument({
+        file_name: genericPreview.file_name,
+        mime_type: genericPreview.mime_type,
+        size_bytes: genericPreview.size_bytes,
+        sha256_hex: genericPreview.sha256_hex,
+        status:
+          genericPreview.status === 'unsupported'
+            ? 'unsupported'
+            : targetApplied || csvImportedCount > 0
+              ? 'confirmed'
+              : 'uploaded',
+        destination:
+          genericPreview.kind === 'pdf_text'
+            ? 'pdf_guide'
+            : genericPreview.kind === 'csv'
+              ? 'csv_import'
+              : genericPreview.kind === 'image'
+                ? 'image_archive'
+                : 'archive',
+        parser_version: genericPreview.parser_version,
+        metadata_json: {
+          kind: genericPreview.kind,
+          pages_count: genericPreview.pages_count ?? null,
+          target_applied: targetApplied,
+          csv_imported_count: csvImportedCount,
+          contains_untrusted_directives: genericPreview.contains_untrusted_directives,
+        },
+        file_blob: selectedFile,
+      });
+
+      const parts = ['Documento archiviato privatamente'];
+      if (targetApplied) parts.push('obiettivi confermati nel profilo');
+      if (csvImportedCount > 0) parts.push(`${csvImportedCount} alimenti importati da CSV`);
+      showToast(`${parts.join(' · ')}.`);
+
+      setGenericPreview(null);
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore archiviazione documento.', 'error');
+    } finally {
+      setConfirming(false);
+    }
+  }
+
+  async function handleCancelExcelPreview() {
+    if (!excelPreview) return;
+    try {
+      await cancelExcelImport(excelPreview);
       showToast('Anteprima annullata: nessun alimento, piano o target è stato modificato.');
     } finally {
-      setPreview(null);
+      setExcelPreview(null);
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   }
 
-  const x1Recipe = preview?.recipes.find((r) => r.is_manual_estimate);
+  async function handleDownloadDoc(doc: DocumentRecord) {
+    if (!doc.storage_path) {
+      showToast('File binario non presente nello Storage per questa voce (solo metadati import).', 'error');
+      return;
+    }
+    const url = await getDocumentDownloadUrl(doc.storage_path);
+    if (!url) {
+      showToast('Impossibile aprire il file protetto.', 'error');
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  const x1Recipe = excelPreview?.recipes.find((r) => r.is_manual_estimate);
 
   return (
     <div className="stack-md">
-      <div className="stack-xs">
-        <h1 className="page-title">Documenti e Import</h1>
-        <p className="subtitle">
-          Archivio privato persistente. I documenti sono letti solo come dati con anteprima, provenienza e conferma esplicita.
-        </p>
+      <div className="row-between" style={{ flexWrap: 'wrap' }}>
+        <div>
+          <h1 className="page-title">Documenti e Import</h1>
+          <p className="subtitle">
+            Archivio privato persistente. I documenti sono letti solo come dati con anteprima, provenienza e conferma esplicita.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="btn btn-soft btn-sm"
+          onClick={() => {
+            setReceiptFile(null);
+            setReceiptDoc(null);
+            setReceiptOpen(true);
+          }}
+        >
+          <Camera size={16} /> Verifica scontrino
+        </button>
       </div>
 
-      {/* Upload Excel */}
-      <section className="card stack-sm" aria-label="Carica file Excel">
-        <div className="row-between">
+      {/* Upload unificato multi-formato */}
+      <section className="card stack-sm" aria-label="Carica documento">
+        <div className="row-between" style={{ flexWrap: 'wrap' }}>
           <div className="row" style={{ gap: 8 }}>
             <FileSpreadsheet size={20} color="var(--forest)" />
-            <h2 className="card-title">Importa piano alimentare Excel (.xlsx)</h2>
+            <h2 className="card-title">Carica documento o file di piano</h2>
           </div>
-          <span className="badge badge-forest">Deterministico · Zero AI</span>
+          <span className="badge badge-forest">Max 15 MB · 50 pag. PDF</span>
         </div>
 
         <p className="muted">
-          Limite dichiarato: 15 MB per file, protezione anti-decompressione e nessuna esecuzione di formule o macro.
-          Tutti i calcoli di macro e costi sono eseguiti in locale prima della conferma.
+          Supporto strutturato locale (zero AI): <strong>Excel (.xlsx)</strong>, <strong>PDF guida (.pdf)</strong>,{' '}
+          <strong>DOCX</strong>, <strong>CSV</strong>, <strong>TXT/MD</strong>, <strong>JSON</strong> e{' '}
+          <strong>immagini JPG/PNG/WebP</strong>. Altri formati (inclusi HEIC non decodificabili) vengono archiviati
+          con etichetta <em>Estrazione non supportata</em> senza inventare dati.
         </p>
 
         <input
           ref={fileInputRef}
           type="file"
-          accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
           className="sr-only"
           id="excel-file-input"
           onChange={(e) => void handleFileSelection(e.target.files?.[0] ?? null)}
@@ -201,26 +349,25 @@ export function DocumentsPage() {
         <div className="row-wrap">
           <label htmlFor="excel-file-input" className="btn btn-primary" style={{ cursor: 'pointer' }}>
             <Upload size={17} />
-            <span>{parsing ? 'Lettura in corso...' : 'Scegli file Excel (.xlsx)'}</span>
+            <span>{parsing ? 'Lettura in corso...' : 'Scegli file (XLSX, PDF, DOCX, CSV, foto...)'}</span>
           </label>
-          <span className="muted" style={{ fontSize: '0.8rem' }}>
-            Altri formati (PDF guida, CSV, DOCX, scontrini foto) saranno aggiunti in M4.
-          </span>
         </div>
 
         {parseError && <div className="callout callout-danger">{parseError}</div>}
       </section>
 
-      {/* Anteprima strutturata prima della conferma */}
-      {preview && (
+      {/* ====================================================================
+          ANTEPRIMA 1: EXCEL PIANO ALIMENTARE (M1 I01–I13 INTATTO)
+         ==================================================================== */}
+      {excelPreview && (
         <section className="card card-strong stack-md" aria-label="Anteprima importazione Excel">
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
-              <span className="badge badge-forest">Anteprima da confermare</span>
-              <h2 style={{ fontSize: '1.2rem', marginTop: 6 }}>{preview.file_name}</h2>
+              <span className="badge badge-forest">Anteprima Excel da confermare</span>
+              <h2 style={{ fontSize: '1.2rem', marginTop: 6 }}>{excelPreview.file_name}</h2>
               <p className="muted tnum">
-                {formatFileSize(preview.size_bytes)} · SHA-256 {preview.sha256_hex.slice(0, 12)}… ·{' '}
-                {preview.sheets_found.length} fogli riconosciuti ({preview.sheets_found.join(', ')})
+                {formatFileSize(excelPreview.size_bytes)} · SHA-256 {excelPreview.sha256_hex.slice(0, 12)}… ·{' '}
+                {excelPreview.sheets_found.length} fogli riconosciuti ({excelPreview.sheets_found.join(', ')})
               </p>
             </div>
           </div>
@@ -232,69 +379,61 @@ export function DocumentsPage() {
                 <strong>Questo file è già stato importato</strong>
               </div>
               <p style={{ marginTop: 4 }}>
-                Esiste già un import confermato con lo stesso contenuto ({existingDuplicateDoc.file_name} del{' '}
-                {new Date(existingDuplicateDoc.created_at).toLocaleDateString('it-IT')}). Se confermi di nuovo, gli
-                alimenti e le ricette con lo stesso codice verranno aggiornati senza creare duplicati silenziosi e senza
-                modificare lo storico dei pasti già registrati.
+                Esiste già un import confermato con lo stesso hash ({existingDuplicateDoc.file_name}). Se confermi di nuovo,
+                alimenti e ricette verranno aggiornati senza duplicati silenziosi e senza alterare lo storico pasti.
               </p>
             </div>
           )}
 
-          {/* Conteggi esatti (I02, I03, I08) */}
           <div className="kpi-grid kpi-grid-4">
             <div className="kpi-box">
               <span className="kpi-label">Alimenti</span>
-              <span className="kpi-value">{preview.counts.foods}</span>
+              <span className="kpi-value">{excelPreview.counts.foods}</span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Header R{preview.header_provenance['Alimenti'] ?? '?'}
+                Header R{excelPreview.header_provenance['Alimenti'] ?? '?'}
               </span>
             </div>
             <div className="kpi-box">
               <span className="kpi-label">Ricette · Legami</span>
               <span className="kpi-value">
-                {preview.counts.recipes} · {preview.counts.recipe_ingredient_links}
+                {excelPreview.counts.recipes} · {excelPreview.counts.recipe_ingredient_links}
               </span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Pasti R{preview.header_provenance['Pasti'] ?? '?'} / Ing. R
-                {preview.header_provenance['Ingredienti'] ?? '?'}
+                Pasti R{excelPreview.header_provenance['Pasti'] ?? '?'} / Ing. R
+                {excelPreview.header_provenance['Ingredienti'] ?? '?'}
               </span>
             </div>
             <div className="kpi-box">
               <span className="kpi-label">Pasti previsti</span>
-              <span className="kpi-value">{preview.counts.planned_meal_occurrences}</span>
+              <span className="kpi-value">{excelPreview.counts.planned_meal_occurrences}</span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                {preview.counts.template_days} giorni · 0 consumati creati
+                {excelPreview.counts.template_days} giorni · 0 consumati creati
               </span>
             </div>
             <div className="kpi-box">
               <span className="kpi-label">Misure da Progressi</span>
-              <span className="kpi-value">{preview.counts.body_measurements_from_empty_Progressi}</span>
-              <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Date vuote ignorate
-              </span>
+              <span className="kpi-value">{excelPreview.counts.body_measurements_from_empty_Progressi}</span>
+              <span className="muted" style={{ fontSize: '0.72rem' }}>Date vuote ignorate</span>
             </div>
           </div>
 
-          {/* Media giornaliera e 4 metriche di costo separate (I04, I05, I06) */}
           <div className="grid-2">
             <div className="card stack-xs">
               <h3 className="card-title">Media settimanale del piano</h3>
               <div className="tnum" style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--forest-ink)' }}>
-                {formatNumber(preview.daily_average.kcal, 2)} kcal / giorno
+                {formatNumber(excelPreview.daily_average.kcal, 2)} kcal / giorno
               </div>
               <div className="tnum subtitle">
-                Proteine {formatGrams(preview.daily_average.protein_g, 2)} · Carboidrati{' '}
-                {formatGrams(preview.daily_average.carbohydrate_g, 2)} · Grassi{' '}
-                {formatGrams(preview.daily_average.fat_g, 2)} · Fibre{' '}
-                {formatGrams(preview.daily_average.fibre_g, 2)}
+                Proteine {formatGrams(excelPreview.daily_average.protein_g, 2)} · Carboidrati{' '}
+                {formatGrams(excelPreview.daily_average.carbohydrate_g, 2)} · Grassi{' '}
+                {formatGrams(excelPreview.daily_average.fat_g, 2)} · Fibre{' '}
+                {formatGrams(excelPreview.daily_average.fibre_g, 2)}
               </div>
               {x1Recipe && (
                 <div className="callout callout-amber" style={{ marginTop: 6 }}>
                   <strong>{x1Recipe.external_source_id} ({x1Recipe.name})</strong>: voce manuale stimata (
-                  {formatKcal(x1Recipe.computed_totals.kcal)}, P {formatNumber(x1Recipe.computed_totals.protein_g, 0)}
-                  /C {formatNumber(x1Recipe.computed_totals.carbohydrate_g, 0)}/G{' '}
-                  {formatNumber(x1Recipe.computed_totals.fat_g, 0)}, {formatEuro(x1Recipe.computed_totals.planned_cost_eur)}
-                  ). Nessun ingrediente inventato.
+                  {formatKcal(x1Recipe.computed_totals.kcal)}, {formatEuro(x1Recipe.computed_totals.planned_cost_eur)}).
+                  Nessun ingrediente inventato.
                 </div>
               )}
             </div>
@@ -306,29 +445,23 @@ export function DocumentsPage() {
                   <tbody>
                     <tr>
                       <td>Costo porzioni ingredienti</td>
-                      <td className="num-col">
-                        <strong>{formatEuro(preview.costs_eur.planned_ingredient_portions)}</strong>
-                      </td>
+                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.planned_ingredient_portions)}</strong></td>
                     </tr>
                     <tr>
                       <td>Confezioni da acquistare (cassa)</td>
-                      <td className="num-col">
-                        <strong>{formatEuro(preview.costs_eur.initial_checkout_empty_pantry)}</strong>
-                      </td>
+                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.initial_checkout_empty_pantry)}</strong></td>
                     </tr>
                     <tr>
                       <td>Cena fuori stimata (separata)</td>
-                      <td className="num-col">{formatEuro(preview.costs_eur.separate_restaurant_estimate)}</td>
+                      <td className="num-col">{formatEuro(excelPreview.costs_eur.separate_restaurant_estimate)}</td>
                     </tr>
                     <tr>
                       <td>Totale teorico piano (porzioni + cena)</td>
-                      <td className="num-col">{formatEuro(preview.costs_eur.plan_portions_plus_restaurant)}</td>
+                      <td className="num-col">{formatEuro(excelPreview.costs_eur.plan_portions_plus_restaurant)}</td>
                     </tr>
                     <tr>
                       <td>Speso reale (acquisti datati)</td>
-                      <td className="num-col">
-                        <strong>{formatEuro(preview.costs_eur.actual_purchases_created)}</strong>
-                      </td>
+                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.actual_purchases_created)}</strong></td>
                     </tr>
                   </tbody>
                 </table>
@@ -336,34 +469,21 @@ export function DocumentsPage() {
             </div>
           </div>
 
-          {/* Scelta settimana di inizio e destinazioni selettive */}
           <div className="card stack-sm">
             <h3 className="card-title">Scegli cosa importare e da quale lunedì</h3>
-
             <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={importCatalog}
-                onChange={(e) => setImportCatalog(e.target.checked)}
-              />
+              <input type="checkbox" checked={importCatalog} onChange={(e) => setImportCatalog(e.target.checked)} />
               <span>
-                Importa catalogo: <strong>{preview.counts.foods} alimenti</strong> e{' '}
-                <strong>{preview.counts.recipes} ricette</strong> ({preview.counts.recipe_ingredient_links} legami)
+                Importa catalogo: <strong>{excelPreview.counts.foods} alimenti</strong> e{' '}
+                <strong>{excelPreview.counts.recipes} ricette</strong>
               </span>
             </label>
-
             <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={importPlan}
-                onChange={(e) => setImportPlan(e.target.checked)}
-              />
+              <input type="checkbox" checked={importPlan} onChange={(e) => setImportPlan(e.target.checked)} />
               <span>
-                Importa piano settimanale ({preview.counts.planned_meal_occurrences} pasti previsti; non crea alcun
-                pasto consumato)
+                Importa piano settimanale ({excelPreview.counts.planned_meal_occurrences} pasti previsti; 0 consumati)
               </span>
             </label>
-
             {importPlan && (
               <div className="field" style={{ maxWidth: 320, marginLeft: 24 }}>
                 <label htmlFor="week-start-input">Settimana di inizio (lunedì)</label>
@@ -374,130 +494,304 @@ export function DocumentsPage() {
                   value={weekStartDate}
                   onChange={(e) => setWeekStartDate(getMondayOfWeek(e.target.value))}
                 />
-                <span className="muted" style={{ fontSize: '0.76rem' }}>
-                  Il foglio contiene solo i nomi dei giorni (Lun–Dom): scegli tu il lunedì di attivazione.
-                </span>
               </div>
             )}
 
-            {/* Proposta foglio Guida (I09) separata da misure/scenari */}
-            {preview.guide && (
+            {excelPreview.guide && (
               <div className="callout stack-sm" style={{ marginTop: 6 }}>
                 <div className="row" style={{ gap: 6 }}>
                   <Info size={16} color="var(--forest)" />
-                  <strong>Foglio Guida: proposta obiettivi (facoltativa, separata dalle misure)</strong>
+                  <strong>Foglio Guida: proposta obiettivi (facoltativa)</strong>
                 </div>
-                <p className="muted">
-                  I valori del referto ({preview.guide.reference_report_items.length} voci) e gli scenari ipotetici (
-                  {preview.guide.hypothetical_scenarios.length} voci) sono informativi e{' '}
-                  <strong>non vengono importati</strong> come misure corporee né come prescrizioni automatiche.
-                </p>
                 <label className="row" style={{ cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={applyGuideTarget}
-                    onChange={(e) => setApplyGuideTarget(e.target.checked)}
-                  />
-                  <span>
-                    Applica obiettivi giornalieri proposti al mio profilo (provenienza:{' '}
-                    {preview.guide.kcal_source_cell ?? 'media menu'})
-                  </span>
+                  <input type="checkbox" checked={applyGuideTarget} onChange={(e) => setApplyGuideTarget(e.target.checked)} />
+                  <span>Applica obiettivi giornalieri proposti al mio profilo ({excelPreview.guide.kcal_source_cell ?? 'media'})</span>
                 </label>
-
-                {applyGuideTarget && (
-                  <div className="form-grid-3" style={{ marginTop: 4 }}>
-                    <div className="field">
-                      <label htmlFor="gt-kcal">kcal/giorno</label>
-                      <input
-                        id="gt-kcal"
-                        className="input tnum"
-                        type="number"
-                        value={targetKcal}
-                        onChange={(e) => setTargetKcal(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="gt-p">Proteine g</label>
-                      <input
-                        id="gt-p"
-                        className="input tnum"
-                        type="number"
-                        value={targetProtein}
-                        onChange={(e) => setTargetProtein(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="gt-c">Carboidrati g</label>
-                      <input
-                        id="gt-c"
-                        className="input tnum"
-                        type="number"
-                        value={targetCarbs}
-                        onChange={(e) => setTargetCarbs(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="gt-g">Grassi g</label>
-                      <input
-                        id="gt-g"
-                        className="input tnum"
-                        type="number"
-                        value={targetFat}
-                        onChange={(e) => setTargetFat(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="gt-f">Fibre g</label>
-                      <input
-                        id="gt-f"
-                        className="input tnum"
-                        type="number"
-                        value={targetFibre}
-                        onChange={(e) => setTargetFibre(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="gt-date">Valido dal</label>
-                      <input
-                        id="gt-date"
-                        className="input tnum"
-                        type="date"
-                        value={targetValidFrom}
-                        onChange={(e) => setTargetValidFrom(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
 
-          {preview.warnings.length > 0 && (
-            <div className="callout callout-amber stack-xs">
-              <strong>Avvisi rilevati ({preview.warnings.length})</strong>
-              {preview.warnings.map((w, idx) => (
-                <p key={idx}>• {w}</p>
-              ))}
-            </div>
-          )}
-
           <div className="row" style={{ justifyContent: 'flex-end', gap: 10 }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={confirming}
-              onClick={() => void handleCancelPreview()}
-            >
+            <button type="button" className="btn" disabled={confirming} onClick={() => void handleCancelExcelPreview()}>
               Annulla senza importare
             </button>
             <button
               type="button"
               className="btn btn-primary"
               disabled={confirming || (!importCatalog && !importPlan && !applyGuideTarget)}
-              onClick={() => void handleConfirm()}
+              onClick={() => void handleConfirmExcel()}
             >
               <CheckCircle2 size={17} />
               <span>{confirming ? 'Importazione...' : 'Conferma import'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* ====================================================================
+          ANTEPRIMA 2: DOCUMENTI AVANZATI M4 (PDF GUIDA, DOCX, CSV, TXT, JSON, FOTO, NON SUPPORTATI)
+         ==================================================================== */}
+      {genericPreview && (
+        <section className="card card-strong stack-md" aria-label="Anteprima documento">
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <span
+                className={`badge ${
+                  genericPreview.status === 'unsupported'
+                    ? 'badge-amber'
+                    : genericPreview.status === 'error'
+                      ? 'badge-danger'
+                      : 'badge-forest'
+                }`}
+              >
+                {genericPreview.kind === 'pdf_text'
+                  ? `PDF testuale (${genericPreview.pages_count} pagine)`
+                  : genericPreview.kind === 'pdf_scanned'
+                    ? 'PDF scansionato (nessun testo)'
+                    : genericPreview.kind === 'docx'
+                      ? 'Documento DOCX'
+                      : genericPreview.kind === 'csv'
+                        ? `Tabella CSV (${genericPreview.csv_rows_count ?? 0} righe)`
+                        : genericPreview.kind === 'json'
+                          ? 'Documento JSON'
+                          : genericPreview.kind === 'image'
+                            ? 'Immagine supportata'
+                            : genericPreview.kind === 'heic_unsupported'
+                              ? 'HEIC non decodificabile'
+                              : 'Estrazione non supportata'}
+              </span>
+              <h2 style={{ fontSize: '1.15rem', marginTop: 6 }}>{genericPreview.file_name}</h2>
+              <p className="muted tnum">
+                {formatFileSize(genericPreview.size_bytes)} · SHA-256 {genericPreview.sha256_hex.slice(0, 12)}…
+              </p>
+            </div>
+          </div>
+
+          {genericPreview.contains_untrusted_directives && genericPreview.untrusted_directive_notice && (
+            <div className="callout callout-amber row" style={{ alignItems: 'flex-start' }}>
+              <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span>{genericPreview.untrusted_directive_notice}</span>
+            </div>
+          )}
+
+          {genericPreview.warnings.map((w, i) => (
+            <div key={i} className="callout callout-amber">
+              {w}
+            </div>
+          ))}
+
+          {/* Guida PDF: proposta obiettivi con pagina di provenienza + separazione scenari/dispendio (F01) */}
+          {genericPreview.pdf_guide && (
+            <div className="card stack-sm">
+              <div className="row-between" style={{ flexWrap: 'wrap' }}>
+                <h3 className="card-title">Proposta dalla guida (da confermare)</h3>
+                <span className="badge badge-forest">Nessuna modifica automatica</span>
+              </div>
+
+              {(genericPreview.pdf_guide.proposedTargets.kcal !== null ||
+                genericPreview.pdf_guide.proposedTargets.protein_g !== null) && (
+                <div className="callout callout-forest stack-sm">
+                  <div className="tnum" style={{ fontSize: '0.86rem' }}>
+                    {genericPreview.pdf_guide.proposedTargets.kcalSource && (
+                      <div><strong>Fonte kcal:</strong> {genericPreview.pdf_guide.proposedTargets.kcalSource}</div>
+                    )}
+                    {genericPreview.pdf_guide.proposedTargets.macrosSource && (
+                      <div><strong>Fonte macro:</strong> {genericPreview.pdf_guide.proposedTargets.macrosSource}</div>
+                    )}
+                  </div>
+
+                  <label className="row" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={applyGuideTarget}
+                      onChange={(e) => setApplyGuideTarget(e.target.checked)}
+                    />
+                    <span>
+                      <strong>Applica questi obiettivi giornalieri al mio profilo</strong> (scegli valori e data)
+                    </span>
+                  </label>
+
+                  {applyGuideTarget && (
+                    <div className="form-grid-3">
+                      <div className="field">
+                        <label htmlFor="pdf-kcal">Energia (kcal)</label>
+                        <input id="pdf-kcal" className="input tnum" type="number" value={targetKcal} onChange={(e) => setTargetKcal(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pdf-p">Proteine (g)</label>
+                        <input id="pdf-p" className="input tnum" type="number" value={targetProtein} onChange={(e) => setTargetProtein(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pdf-c">Carboidrati (g)</label>
+                        <input id="pdf-c" className="input tnum" type="number" value={targetCarbs} onChange={(e) => setTargetCarbs(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pdf-g">Grassi (g)</label>
+                        <input id="pdf-g" className="input tnum" type="number" value={targetFat} onChange={(e) => setTargetFat(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="pdf-f">Fibre (g)</label>
+                        <input id="pdf-f" className="input tnum" type="number" value={targetFibre} onChange={(e) => setTargetFibre(e.target.value)} />
+                      </div>
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label htmlFor="pdf-date">Valido dal</label>
+                        <input id="pdf-date" className="input tnum" type="date" value={targetValidFrom} onChange={(e) => setTargetValidFrom(e.target.value)} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {genericPreview.pdf_guide.referenceReportItems.length > 0 && (
+                <div className="stack-xs">
+                  <strong style={{ fontSize: '0.84rem' }}>
+                    Referto citato nel documento (solo informativo, non salvato come nuova misura)
+                  </strong>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    {genericPreview.pdf_guide.referenceReportItems.map((it, i) => (
+                      <span key={i} className="badge tnum">
+                        Pag. {it.page} · {it.label}: {it.value}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {genericPreview.pdf_guide.hypotheticalScenarios.length > 0 && (
+                <div className="callout stack-xs">
+                  <strong>
+                    Scenari ipotetici peso/BF rilevati ({genericPreview.pdf_guide.hypotheticalScenarios.length}) — NON importati come misure effettuate (F01)
+                  </strong>
+                  {genericPreview.pdf_guide.hypotheticalScenarios.slice(0, 3).map((sc, i) => (
+                    <div key={i} className="muted" style={{ fontSize: '0.8rem' }}>
+                      Pag. {sc.page}: {sc.snippet}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {genericPreview.pdf_guide.expenditureEstimates.length > 0 && (
+                <div className="callout stack-xs">
+                  <strong>
+                    Stime di dispendio ipotizzato ({genericPreview.pdf_guide.expenditureEstimates.length}) — NON importate come calorie consumate (F01)
+                  </strong>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    {genericPreview.pdf_guide.expenditureEstimates.map((ex, i) => (
+                      <span key={i} className="badge tnum">
+                        Pag. {ex.page} · {ex.value}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* CSV: anteprima candidati alimenti */}
+          {genericPreview.kind === 'csv' && (
+            <div className="card stack-xs">
+              <div className="muted tnum">
+                Colonne: {(genericPreview.csv_headers ?? []).join(', ') || '—'} ·{' '}
+                {genericPreview.csv_rows_count ?? 0} righe
+              </div>
+              {genericPreview.csv_food_candidates && genericPreview.csv_food_candidates.length > 0 ? (
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={importCsvFoods}
+                    onChange={(e) => setImportCsvFoods(e.target.checked)}
+                  />
+                  <span>
+                    Importa <strong>{genericPreview.csv_food_candidates.length} alimenti</strong> nel tuo catalogo personale
+                  </span>
+                </label>
+              ) : (
+                <p className="muted">
+                  Nessuna colonna alimenti/kcal riconosciuta automaticamente: puoi comunque archiviare il CSV privatamente.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* JSON summary */}
+          {genericPreview.json_summary && (
+            <div className="callout tnum">
+              Tipo radice JSON: <strong>{genericPreview.json_summary.rootType}</strong>
+              {genericPreview.json_summary.itemCount !== null
+                ? ` (${genericPreview.json_summary.itemCount} elementi)`
+                : ''}
+              {genericPreview.json_summary.topLevelKeys.length > 0
+                ? ` · Chiavi: ${genericPreview.json_summary.topLevelKeys.join(', ')}`
+                : ''}
+            </div>
+          )}
+
+          {/* Estratto testuale sicuro (sempre reso come puro testo, mai HTML) */}
+          {genericPreview.text_excerpt && (
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600 }}>
+                Mostra estratto testuale letto (sola lettura, dato inerte)
+              </summary>
+              <pre
+                style={{
+                  marginTop: 8,
+                  padding: 12,
+                  borderRadius: 10,
+                  background: 'var(--bg)',
+                  border: '1px solid var(--border)',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  fontSize: '0.78rem',
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                }}
+              >
+                {genericPreview.text_excerpt}
+              </pre>
+            </details>
+          )}
+
+          <div className="row-wrap" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setGenericPreview(null);
+                setSelectedFile(null);
+                if (fileInputRef.current) fileInputRef.current.value = '';
+              }}
+            >
+              Annulla
+            </button>
+            {genericPreview.kind === 'image' && selectedFile && (
+              <button
+                type="button"
+                className="btn btn-soft"
+                onClick={() => {
+                  const f = selectedFile;
+                  setGenericPreview(null);
+                  setReceiptDoc(null);
+                  setReceiptFile(f);
+                  setReceiptOpen(true);
+                }}
+              >
+                <Camera size={16} /> Apri in Verifica scontrino
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={confirming || genericPreview.status === 'error'}
+              onClick={() => void handleConfirmGenericDocument()}
+            >
+              <CheckCircle2 size={16} />
+              {confirming
+                ? 'Salvataggio...'
+                : applyGuideTarget
+                  ? 'Archivia e applica target'
+                  : importCsvFoods
+                    ? 'Archivia e importa CSV'
+                    : 'Archivia documento privato'}
             </button>
           </div>
         </section>
@@ -515,64 +809,105 @@ export function DocumentsPage() {
           </p>
         ) : (
           <div className="stack-sm">
-            {documents.map((doc) => (
-              <div
-                key={doc.id}
-                className="card card-strong row-between"
-                style={{ padding: '12px 14px', borderRadius: 14 }}
-              >
-                <div className="row" style={{ gap: 10, minWidth: 0 }}>
-                  <FileText size={19} color="var(--forest)" style={{ flexShrink: 0 }} />
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      style={{
-                        fontWeight: 700,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {doc.file_name}
-                    </div>
-                    <div className="muted tnum" style={{ fontSize: '0.78rem' }}>
-                      {formatFileSize(doc.size_bytes)} · {new Date(doc.created_at).toLocaleString('it-IT')} ·{' '}
-                      {doc.sha256_hex.slice(0, 10)}…
+            {documents.map((doc) => {
+              const isReceipt =
+                doc.destination === 'receipt' ||
+                (doc.mime_type.startsWith('image/') && !doc.file_name.toLowerCase().endsWith('.heic'));
+              return (
+                <div
+                  key={doc.id}
+                  className="card card-strong row-between"
+                  style={{ padding: '12px 14px', borderRadius: 14, flexWrap: 'wrap' }}
+                >
+                  <div className="row" style={{ gap: 10, minWidth: 0 }}>
+                    <FileText size={19} color="var(--forest)" style={{ flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 700,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {doc.file_name}
+                      </div>
+                      <div className="muted tnum" style={{ fontSize: '0.78rem' }}>
+                        {formatFileSize(doc.size_bytes)} · {new Date(doc.created_at).toLocaleString('it-IT')} ·{' '}
+                        {doc.sha256_hex.slice(0, 10)}…
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  <span
-                    className={`badge ${
-                      doc.status === 'confirmed'
-                        ? 'badge-forest'
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    <span
+                      className={`badge ${
+                        doc.status === 'confirmed'
+                          ? 'badge-forest'
+                          : doc.status === 'cancelled' || doc.status === 'unsupported' || doc.status === 'to_verify'
+                            ? 'badge-amber'
+                            : ''
+                      }`}
+                    >
+                      {doc.status === 'confirmed'
+                        ? 'Confermato'
                         : doc.status === 'cancelled'
-                          ? 'badge-amber'
-                          : ''
-                    }`}
-                  >
-                    {doc.status === 'confirmed'
-                      ? 'Confermato'
-                      : doc.status === 'cancelled'
-                        ? 'Annullato'
-                        : doc.status}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    aria-label={`Elimina ${doc.file_name}`}
-                    onClick={() => {
-                      void deleteDocument(doc.id).then(() => showToast('Documento eliminato.'));
-                    }}
-                    style={{ minWidth: 36, padding: '0 8px', color: 'var(--danger)' }}
-                  >
-                    <Trash2 size={15} />
-                  </button>
+                          ? 'Annullato'
+                          : doc.status === 'unsupported'
+                            ? 'Estrazione non supportata'
+                            : doc.status === 'to_verify'
+                              ? 'Da verificare'
+                              : 'Archiviato'}
+                    </span>
+                    {isReceipt && (
+                      <button
+                        type="button"
+                        className="btn btn-soft btn-sm"
+                        onClick={() => {
+                          setReceiptFile(null);
+                          setReceiptDoc(doc);
+                          setReceiptOpen(true);
+                        }}
+                      >
+                        <Camera size={14} /> Verifica
+                      </button>
+                    )}
+                    {doc.storage_path && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Scarica ${doc.file_name}`}
+                        onClick={() => void handleDownloadDoc(doc)}
+                        style={{ minWidth: 34, padding: '0 6px' }}
+                      >
+                        <Download size={15} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      aria-label={`Elimina ${doc.file_name}`}
+                      onClick={() => {
+                        void deleteDocument(doc.id).then(() => showToast('Documento eliminato.'));
+                      }}
+                      style={{ minWidth: 34, padding: '0 6px', color: 'var(--danger)' }}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
+
+      <ReceiptVerifySheet
+        open={receiptOpen}
+        initialFile={receiptFile}
+        initialDocument={receiptDoc}
+        planWeekStart={getMondayOfWeek(todayIso)}
+        onClose={() => setReceiptOpen(false)}
+      />
     </div>
   );
 }
