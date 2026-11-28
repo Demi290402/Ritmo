@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -22,13 +23,16 @@ import type {
   FriendRequest,
   NutritionTarget,
   PantryMovementReason,
+  PendingMutation,
   Profile,
+  PushSubscriptionRecord,
   Recipe,
   RecipeIngredient,
   SharedItem,
   SharingPreferences,
   SocialProfile,
   SocialSearchResult,
+  SyncConflict,
   ThemePreference,
   Unit,
   UserDataset,
@@ -70,14 +74,42 @@ import type {
   UpsertRecipeInput,
   UpsertWorkoutTemplateInput,
 } from '../data/repository';
+import { createVersionedBackup, type RitmoBackupFile } from '../export/backupManager';
+import { buildUserExcelWorkbookBytes } from '../export/excelExporter';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
-import { clearUserLocalCache, generateUuid, getPendingMutationCount } from '../offline/idbStore';
+import {
+  clearUserLocalCache,
+  generateUuid,
+  GUEST_LOCAL_USER_ID,
+  listPendingMutations,
+  listPrivateMediaEntries,
+  listSyncConflicts,
+  readCachedDataset,
+  readGuestDatasetIfNonEmpty,
+} from '../offline/idbStore';
+import {
+  applyWaitingServiceWorkerUpdate,
+  getPushEnvironmentStatus,
+  getWebPushPublicKey,
+  isRunningStandalone,
+  subscribeCurrentDevicePush,
+  unsubscribeCurrentDevicePush,
+  type BeforeInstallPromptEvent,
+} from '../offline/pwaManager';
+import {
+  flushOfflineQueue,
+  isNetworkLikeError,
+  queueOfflineMutation,
+  resolvePurchaseSyncConflict,
+  type ConflictResolutionStrategy,
+  type FlushQueueResult,
+} from '../offline/syncEngine';
 
 export interface ActiveSessionUser {
   id: string;
   email: string;
   displayName: string;
-  mode: 'supabase' | 'local_sandbox';
+  mode: 'supabase' | 'local_sandbox' | 'guest_local';
 }
 
 export interface ToastItem {
@@ -107,7 +139,16 @@ export const LOCAL_SANDBOX_ACCOUNTS: ActiveSessionUser[] = [
   },
 ];
 
+const GUEST_USER: ActiveSessionUser = {
+  id: GUEST_LOCAL_USER_ID,
+  email: 'ospite@locale.ritmo',
+  displayName: 'Ospite locale',
+  mode: 'guest_local',
+};
+
 const LOCAL_SESSION_KEY = 'ritmo_local_sandbox_user_v1';
+const GUEST_SESSION_KEY = 'ritmo_guest_session_v1';
+const OFFLINE_SUPABASE_HINT_KEY = 'ritmo_offline_session_hint_v1';
 const THEME_STORAGE_KEY = 'ritmo_theme_pref_v1';
 
 interface AppContextValue {
@@ -127,7 +168,19 @@ interface AppContextValue {
   todayIso: string;
   timezone: string;
   themePreference: ThemePreference;
+  pendingMutations: PendingMutation[];
   pendingMutationsCount: number;
+  syncConflicts: SyncConflict[];
+  isSyncing: boolean;
+  swUpdateAvailable: boolean;
+  applySwUpdate: () => void;
+  installPromptAvailable: boolean;
+  isStandalone: boolean;
+  triggerInstallPrompt: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
+  guestMergeCandidate: UserDataset | null;
+  mergeGuestData: () => Promise<void>;
+  discardGuestData: () => Promise<void>;
+  deferGuestMerge: () => void;
   toasts: ToastItem[];
   showToast: (message: string, tone?: 'default' | 'error') => void;
   dismissToast: (id: string) => void;
@@ -137,7 +190,11 @@ interface AppContextValue {
   signUpWithEmail: (email: string, password: string, displayName: string) => Promise<string>;
   sendPasswordReset: (email: string) => Promise<void>;
   enterLocalSandbox: (accountId: string) => Promise<void>;
+  enterGuestMode: () => Promise<void>;
   logout: (options?: { wipeLocalCache?: boolean }) => Promise<void>;
+  // Sync & Conflicts (M5)
+  syncNow: () => Promise<FlushQueueResult | null>;
+  resolveConflict: (conflict: SyncConflict, strategy: ConflictResolutionStrategy) => Promise<void>;
   // Data operations
   refreshDataset: () => Promise<void>;
   updateProfile: (patch: Partial<Profile>) => Promise<void>;
@@ -164,7 +221,7 @@ interface AppContextValue {
   updateMealLog: (mealLogId: string, patch: UpdateMealLogPatch) => Promise<void>;
   deleteMealLog: (mealLogId: string) => Promise<void>;
   addWater: (dateIso: string, amountMl: number, reversesEventId?: string | null) => Promise<void>;
-  // M2: Spesa, dispensa, budget e sostituzioni
+  // M2
   recordPurchase: (input: RecordPurchaseInput, mutationId?: string) => Promise<{ deduplicated: boolean }>;
   updatePurchase: (purchaseId: string, input: UpdatePurchaseInput) => Promise<void>;
   deletePurchase: (purchaseId: string) => Promise<void>;
@@ -182,7 +239,7 @@ interface AppContextValue {
     originalFoodId: string,
     substituteFoodId: string,
   ) => Promise<{ updatedMealsCount: number }>;
-  // M3: Allenamento, Corpo e Giornata
+  // M3
   upsertExercise: (input: UpsertExerciseInput) => Promise<Exercise>;
   upsertWorkoutTemplate: (input: UpsertWorkoutTemplateInput) => Promise<void>;
   deleteWorkoutTemplate: (templateId: string) => Promise<void>;
@@ -220,7 +277,7 @@ interface AppContextValue {
     replaceActivityId?: string | null,
   ) => Promise<void>;
   reorderDayActivities: (updates: Array<{ id: string; sort_order: number }>) => Promise<void>;
-  // M4: Documenti avanzati, foto ricette/pasti, AI opzionale e Sociale
+  // M4
   archiveDocument: (input: ArchiveDocumentInput) => Promise<DocumentRecord>;
   updateDocumentMetadata: (
     documentId: string,
@@ -269,6 +326,21 @@ interface AppContextValue {
     new_foods_created: number;
     deduplicated: boolean;
   }>;
+  // M5: Web Push, Export Excel, Backup JSON, Ripristino e Cancellazione
+  subscribeDevicePush: (deviceLabel: string) => Promise<PushSubscriptionRecord>;
+  unsubscribeDevicePush: (subscriptionId: string) => Promise<void>;
+  sendTestPush: (subscriptionId?: string) => Promise<{ ok: boolean; sent: number; failed: number; message: string }>;
+  exportExcelWorkbook: () => { fileName: string; bytes: Uint8Array };
+  exportJsonBackup: (includeMedia: boolean) => Promise<{ fileName: string; backup: RitmoBackupFile; jsonText: string }>;
+  restoreJsonBackup: (
+    backup: RitmoBackupFile,
+    mode: 'merge' | 'replace',
+  ) => Promise<{ addedSummary: Record<string, number>; mediaRestored: number }>;
+  purgeAppData: (confirmationPhrase: string) => Promise<{ purged_app_data: boolean; account_retained: boolean }>;
+  deleteAccount: (
+    confirmationPhrase: string,
+    password?: string,
+  ) => Promise<{ deleted_account: boolean; storage_files_removed: number; message: string }>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -289,7 +361,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataset, setDataset] = useState<UserDataset | null>(null);
-  const [pendingMutationsCount, setPendingMutationsCount] = useState(0);
+  const [pendingMutations, setPendingMutations] = useState<PendingMutation[]>([]);
+  const [syncConflicts, setSyncConflicts] = useState<SyncConflict[]>([]);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(() => isRunningStandalone());
+  const deferredInstallRef = useRef<BeforeInstallPromptEvent | null>(null);
+  const [installPromptAvailable, setInstallPromptAvailable] = useState(false);
+  const [guestMergeCandidate, setGuestMergeCandidate] = useState<UserDataset | null>(null);
+  const guestDeferredRef = useRef(false);
+
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
@@ -322,16 +403,54 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return localRepo;
   }, [user, supabaseRepo, localRepo]);
 
-  // Monitor online/offline state
+  // Monitor online/offline, PWA install prompt e aggiornamenti Service Worker (O06, N01)
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
+    const handleSwUpdate = () => setSwUpdateAvailable(true);
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      deferredInstallRef.current = e as BeforeInstallPromptEvent;
+      setInstallPromptAvailable(true);
+    };
+    const handleAppInstalled = () => {
+      deferredInstallRef.current = null;
+      setInstallPromptAvailable(false);
+      setIsStandalone(true);
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('ritmo:sw-update-available', handleSwUpdate);
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('ritmo:sw-update-available', handleSwUpdate);
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
     };
+  }, []);
+
+  const applySwUpdate = useCallback(() => {
+    const triggered = applyWaitingServiceWorkerUpdate();
+    if (!triggered) {
+      window.location.reload();
+    }
+  }, []);
+
+  const triggerInstallPrompt = useCallback(async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
+    const promptEvt = deferredInstallRef.current;
+    if (!promptEvt) return 'unavailable';
+    await promptEvt.prompt();
+    const choice = await promptEvt.userChoice;
+    deferredInstallRef.current = null;
+    setInstallPromptAvailable(false);
+    if (choice.outcome === 'accepted') {
+      setIsStandalone(true);
+    }
+    return choice.outcome;
   }, []);
 
   // Apply theme preference
@@ -346,30 +465,68 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return undefined;
   }, [themePreference]);
 
-  // Initialize Auth session (Supabase if configured, or restore explicit local sandbox session)
+  // Initialize Auth session (Supabase + offline reopen O01, Guest locale, o Local Sandbox)
   useEffect(() => {
     let mounted = true;
     const client = getSupabaseClient();
 
     async function init() {
       try {
-        if (client) {
-          const { data } = await client.auth.getSession();
-          cleanAuthCallbackUrl();
-          if (mounted && data.session?.user) {
-            const u = data.session.user;
-            setUser({
-              id: u.id,
-              email: u.email ?? '',
-              displayName:
-                (u.user_metadata?.full_name as string) ||
-                (u.user_metadata?.name as string) ||
-                u.email?.split('@')[0] ||
-                '',
-              mode: 'supabase',
-            });
+        if (localStorage.getItem(GUEST_SESSION_KEY) === '1') {
+          if (mounted) {
+            setUser(GUEST_USER);
             setAuthLoading(false);
-            return;
+          }
+          return;
+        }
+
+        if (client) {
+          try {
+            const { data } = await client.auth.getSession();
+            cleanAuthCallbackUrl();
+            if (mounted && data.session?.user) {
+              const u = data.session.user;
+              const sessionUser: ActiveSessionUser = {
+                id: u.id,
+                email: u.email ?? '',
+                displayName:
+                  (u.user_metadata?.full_name as string) ||
+                  (u.user_metadata?.name as string) ||
+                  u.email?.split('@')[0] ||
+                  '',
+                mode: 'supabase',
+              };
+              localStorage.setItem(
+                OFFLINE_SUPABASE_HINT_KEY,
+                JSON.stringify({
+                  id: sessionUser.id,
+                  email: sessionUser.email,
+                  displayName: sessionUser.displayName,
+                }),
+              );
+              setUser(sessionUser);
+              setAuthLoading(false);
+              return;
+            }
+          } catch {
+            // O01: se l'utente riapre completamente offline con cache già salvata,
+            // ripristina solo l'identità già autenticata con dataset locale presente (zero falsi stati vuoti).
+            if (typeof navigator !== 'undefined' && !navigator.onLine) {
+              const rawHint = localStorage.getItem(OFFLINE_SUPABASE_HINT_KEY);
+              if (rawHint) {
+                try {
+                  const hint = JSON.parse(rawHint) as { id: string; email: string; displayName: string };
+                  const cached = await readCachedDataset(hint.id);
+                  if (mounted && cached) {
+                    setUser({ ...hint, mode: 'supabase' });
+                    setAuthLoading(false);
+                    return;
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
           }
         }
 
@@ -398,7 +555,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
           cleanAuthCallbackUrl();
           if (session?.user) {
             localStorage.removeItem(LOCAL_SESSION_KEY);
-            setUser({
+            localStorage.removeItem(GUEST_SESSION_KEY);
+            const sessionUser: ActiveSessionUser = {
               id: session.user.id,
               email: session.user.email ?? '',
               displayName:
@@ -407,9 +565,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 session.user.email?.split('@')[0] ||
                 '',
               mode: 'supabase',
-            });
+            };
+            localStorage.setItem(
+              OFFLINE_SUPABASE_HINT_KEY,
+              JSON.stringify({
+                id: sessionUser.id,
+                email: sessionUser.email,
+                displayName: sessionUser.displayName,
+              }),
+            );
+            setUser(sessionUser);
           }
         } else if (event === 'SIGNED_OUT') {
+          localStorage.removeItem(OFFLINE_SUPABASE_HINT_KEY);
           setUser((prev) => (prev?.mode === 'supabase' ? null : prev));
           setDataset(null);
         }
@@ -425,10 +593,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const refreshQueueState = useCallback(async (userId: string) => {
+    const [pending, conflicts] = await Promise.all([
+      listPendingMutations(userId),
+      listSyncConflicts(userId),
+    ]);
+    setPendingMutations(pending);
+    setSyncConflicts(conflicts);
+  }, []);
+
   const refreshDataset = useCallback(async () => {
     if (!user) {
       setDataset(null);
-      setPendingMutationsCount(0);
+      setPendingMutations([]);
+      setSyncConflicts([]);
       return;
     }
     setDataLoading(true);
@@ -439,18 +617,137 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setThemePreferenceState(data.profile.theme_preference);
         localStorage.setItem(THEME_STORAGE_KEY, data.profile.theme_preference);
       }
-      const pending = await getPendingMutationCount(user.id);
-      setPendingMutationsCount(pending);
+      await refreshQueueState(user.id);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Errore nel caricamento dati.', 'error');
+      // Fallback cache locale per utente (O01)
+      const cached = await readCachedDataset(user.id);
+      if (cached) {
+        setDataset(cached);
+        await refreshQueueState(user.id);
+      } else {
+        showToast(err instanceof Error ? err.message : 'Errore nel caricamento dati.', 'error');
+      }
     } finally {
       setDataLoading(false);
     }
-  }, [user, activeRepo, showToast]);
+  }, [user, activeRepo, refreshQueueState, showToast]);
 
   useEffect(() => {
-    refreshDataset();
+    void refreshDataset();
   }, [refreshDataset]);
+
+  // Rileva dati ospite locali al login su un account reale/sandbox e propone anteprima unione (M5)
+  useEffect(() => {
+    if (!user || user.mode === 'guest_local' || guestDeferredRef.current) {
+      setGuestMergeCandidate(null);
+      return;
+    }
+    let active = true;
+    void readGuestDatasetIfNonEmpty().then((guestDs) => {
+      if (active && guestDs) {
+        setGuestMergeCandidate(guestDs);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
+  // Sincronizzazione coda offline (O02–O05)
+  const syncNow = useCallback(async (): Promise<FlushQueueResult | null> => {
+    if (!user) return null;
+    if (isSyncing) return null;
+
+    const currentPending = await listPendingMutations(user.id);
+    if (currentPending.length === 0) {
+      await refreshQueueState(user.id);
+      return {
+        synced: 0,
+        conflicts: (await listSyncConflicts(user.id)).length,
+        remaining: 0,
+        pausedForAuth: false,
+        pausedOffline: false,
+        errors: [],
+      };
+    }
+
+    setIsSyncing(true);
+    try {
+      // O05: su Supabase controlla che la sessione Auth attiva appartenga esattamente a user.id
+      let activeSessionUserId: string | null = user.id;
+      if (user.mode === 'supabase') {
+        const client = getSupabaseClient();
+        const { data } = client ? await client.auth.getSession() : { data: { session: null } };
+        activeSessionUserId = data.session?.user?.id ?? null;
+      }
+
+      const result = await flushOfflineQueue({
+        userId: user.id,
+        activeSessionUserId,
+        isOnline: typeof navigator !== 'undefined' ? navigator.onLine : isOnline,
+        repository: activeRepo,
+        checkPurchaseRevision: (purchaseId, expectedRevision) =>
+          activeRepo.checkPurchaseRevision(user.id, purchaseId, expectedRevision),
+      });
+
+      await refreshDataset();
+
+      if (result.pausedForAuth) {
+        showToast(
+          'Sessione scaduta: accedi di nuovo con il tuo account per sincronizzare la coda in sicurezza.',
+          'error',
+        );
+      } else if (result.conflicts > 0) {
+        showToast(
+          `Rilevati ${result.conflicts} conflitti di sincronizzazione: apri «Risolvi» per scegliere la versione.`,
+          'error',
+        );
+      } else if (result.synced > 0) {
+        showToast(
+          `${result.synced} operazion${result.synced === 1 ? 'e sincronizzata' : 'i sincronizzate'} senza duplicati.`,
+        );
+      }
+      return result;
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [user, isSyncing, isOnline, activeRepo, refreshDataset, refreshQueueState, showToast]);
+
+  // Auto-sync al ritorno online o al focus della finestra (ARCHITETTURA §8)
+  useEffect(() => {
+    if (!user || !isOnline) return;
+    void syncNow();
+  }, [isOnline, user?.id]);
+
+  useEffect(() => {
+    if (!user) return;
+    const handleFocus = () => {
+      if (navigator.onLine) void syncNow();
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [user, syncNow]);
+
+  const resolveConflict = useCallback(
+    async (conflict: SyncConflict, strategy: ConflictResolutionStrategy) => {
+      if (!user) return;
+      await resolvePurchaseSyncConflict({
+        userId: user.id,
+        conflict,
+        strategy,
+        repository: activeRepo,
+      });
+      await refreshDataset();
+      showToast(
+        strategy === 'keep_local'
+          ? 'Conflitto risolto: modifica locale applicata.'
+          : strategy === 'keep_server'
+            ? 'Conflitto risolto: mantenuta versione server.'
+            : 'Conflitto risolto: registrata rettifica esplicita senza perdere importi.',
+      );
+    },
+    [user, activeRepo, refreshDataset, showToast],
+  );
 
   // Derived indexes
   const foodsById = useMemo(
@@ -560,9 +857,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const enterLocalSandbox = useCallback(async (accountId: string) => {
     const found = LOCAL_SANDBOX_ACCOUNTS.find((a) => a.id === accountId);
     if (!found) throw new Error('Account locale non valido.');
+    localStorage.removeItem(GUEST_SESSION_KEY);
     localStorage.setItem(LOCAL_SESSION_KEY, found.id);
+    guestDeferredRef.current = false;
     setDataset(null);
     setUser(found);
+  }, []);
+
+  const enterGuestMode = useCallback(async () => {
+    localStorage.removeItem(LOCAL_SESSION_KEY);
+    localStorage.setItem(GUEST_SESSION_KEY, '1');
+    setDataset(null);
+    setUser(GUEST_USER);
+  }, []);
+
+  const mergeGuestData = useCallback(async () => {
+    if (!user || !guestMergeCandidate || user.mode === 'guest_local') return;
+    const guestMedia = await listPrivateMediaEntries(GUEST_LOCAL_USER_ID);
+    const guestBackup = await createVersionedBackup({
+      dataset: guestMergeCandidate,
+      includeMedia: true,
+      mediaEntries: guestMedia,
+    });
+    await activeRepo.restoreFromBackup(user.id, guestBackup, 'merge');
+    await clearUserLocalCache(GUEST_LOCAL_USER_ID);
+    setGuestMergeCandidate(null);
+    await refreshDataset();
+    showToast('Dati ospite uniti nel tuo account senza duplicati.');
+  }, [user, guestMergeCandidate, activeRepo, refreshDataset, showToast]);
+
+  const discardGuestData = useCallback(async () => {
+    await clearUserLocalCache(GUEST_LOCAL_USER_ID);
+    setGuestMergeCandidate(null);
+    showToast('Dati ospite locali rimossi dal dispositivo.');
+  }, [showToast]);
+
+  const deferGuestMerge = useCallback(() => {
+    guestDeferredRef.current = true;
+    setGuestMergeCandidate(null);
   }, []);
 
   const logout = useCallback(
@@ -573,16 +905,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (prevUser.mode === 'supabase') {
         const client = getSupabaseClient();
         if (client) await client.auth.signOut();
+        localStorage.removeItem(OFFLINE_SUPABASE_HINT_KEY);
+      } else if (prevUser.mode === 'guest_local') {
+        localStorage.removeItem(GUEST_SESSION_KEY);
       } else {
         localStorage.removeItem(LOCAL_SESSION_KEY);
       }
-      // Su Supabase pulisce sempre IndexedDB dell'utente (P07); in sandbox locale su scelta esplicita
       if (shouldWipe) {
         await clearUserLocalCache(prevUser.id);
       }
       setUser(null);
       setDataset(null);
-      setPendingMutationsCount(0);
+      setPendingMutations([]);
+      setSyncConflicts([]);
+      setGuestMergeCandidate(null);
     },
     [user],
   );
@@ -728,14 +1064,43 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  // Offline-aware: logMeal (O02)
   const logMeal = useCallback(
     async (input: LogMealInput, mutationId?: string) => {
       const u = requireUser();
-      const res = await activeRepo.logMeal(u.id, mutationId ?? generateUuid(), input);
-      await refreshDataset();
-      return { deduplicated: res.deduplicated };
+      const mId = mutationId ?? generateUuid();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(u.id, 'log_meal', { input }, {
+          mutationId: mId,
+          label: `Pasto: ${input.title_snapshot}`,
+          currentDataset: dataset,
+        });
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        showToast('Pasto salvato offline in coda: sarà sincronizzato al ritorno in rete.');
+        return { deduplicated: false };
+      }
+      try {
+        const res = await activeRepo.logMeal(u.id, mId, input);
+        await refreshDataset();
+        return { deduplicated: res.deduplicated };
+      } catch (err) {
+        if (isNetworkLikeError(err)) {
+          const queued = await queueOfflineMutation(u.id, 'log_meal', { input }, {
+            mutationId: mId,
+            label: `Pasto: ${input.title_snapshot}`,
+            currentDataset: dataset,
+          });
+          if (queued.nextDataset) setDataset(queued.nextDataset);
+          await refreshQueueState(u.id);
+          showToast('Rete assente: pasto salvato in coda offline.');
+          return { deduplicated: false };
+        }
+        throw err;
+      }
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState, showToast],
   );
 
   const updateMealLog = useCallback(
@@ -756,32 +1121,102 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  // Offline-aware: addWater (O02)
   const addWater = useCallback(
     async (dateIso: string, amountMl: number, reversesEventId: string | null = null) => {
       const u = requireUser();
-      await activeRepo.recordWaterEvent(u.id, generateUuid(), dateIso, amountMl, reversesEventId);
-      await refreshDataset();
+      const mId = generateUuid();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'add_water',
+          { dateIso, amountMl, reversesEventId },
+          {
+            mutationId: mId,
+            label: `Acqua ${amountMl >= 0 ? '+' : ''}${amountMl} ml`,
+            currentDataset: dataset,
+          },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        return;
+      }
+      try {
+        await activeRepo.recordWaterEvent(u.id, mId, dateIso, amountMl, reversesEventId);
+        await refreshDataset();
+      } catch (err) {
+        if (isNetworkLikeError(err)) {
+          const queued = await queueOfflineMutation(
+            u.id,
+            'add_water',
+            { dateIso, amountMl, reversesEventId },
+            {
+              mutationId: mId,
+              label: `Acqua ${amountMl >= 0 ? '+' : ''}${amountMl} ml`,
+              currentDataset: dataset,
+            },
+          );
+          if (queued.nextDataset) setDataset(queued.nextDataset);
+          await refreshQueueState(u.id);
+          return;
+        }
+        throw err;
+      }
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState],
   );
 
+  // Offline-aware: recordPurchase & updatePurchase (O02, O04 con expected_revision)
   const recordPurchase = useCallback(
     async (input: RecordPurchaseInput, mutationId?: string) => {
       const u = requireUser();
-      const res = await activeRepo.recordPurchase(u.id, mutationId ?? generateUuid(), input);
+      const mId = mutationId ?? generateUuid();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(u.id, 'record_purchase', { input }, {
+          mutationId: mId,
+          label: `Acquisto ${input.store_name}`,
+          currentDataset: dataset,
+        });
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        showToast('Acquisto salvato in coda offline.');
+        return { deduplicated: false };
+      }
+      const res = await activeRepo.recordPurchase(u.id, mId, input);
       await refreshDataset();
       return { deduplicated: res.deduplicated };
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState, showToast],
   );
 
   const updatePurchase = useCallback(
     async (purchaseId: string, input: UpdatePurchaseInput) => {
       const u = requireUser();
+      const existing = dataset?.purchases.find((p) => p.id === purchaseId);
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'update_purchase',
+          { purchaseId, input },
+          {
+            entityId: purchaseId,
+            expectedRevision: existing?.revision ?? null,
+            label: `Modifica acquisto ${input.store_name ?? existing?.store_name_snapshot ?? ''}`,
+            currentDataset: dataset,
+          },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        showToast('Modifica acquisto salvata offline (verrà controllata per conflitti alla riconnessione).');
+        return;
+      }
       await activeRepo.updatePurchase(u.id, purchaseId, input);
       await refreshDataset();
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState, showToast],
   );
 
   const deletePurchase = useCallback(
@@ -833,7 +1268,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
-  // M3 callbacks
+  // M3 callbacks (con supporto offline O02 su serie, sessioni, misure e attività)
   const upsertExercise = useCallback(
     async (input: UpsertExerciseInput) => {
       const u = requireUser();
@@ -875,20 +1310,45 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const updateWorkoutSession = useCallback(
     async (sessionId: string, patch: UpdateWorkoutSessionPatch) => {
       const u = requireUser();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'update_workout_session',
+          { sessionId, patch },
+          { entityId: sessionId, label: 'Aggiorna sessione allenamento', currentDataset: dataset },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        return;
+      }
       await activeRepo.updateWorkoutSession(u.id, sessionId, patch);
       await refreshDataset();
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState],
   );
 
   const updateWorkoutSet = useCallback(
     async (setId: string, patch: UpdateWorkoutSetPatch) => {
       const u = requireUser();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'update_workout_set',
+          { setId, patch },
+          { entityId: setId, label: 'Serie allenamento', currentDataset: dataset },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        const updatedSet = queued.nextDataset?.workoutSets.find((s) => s.id === setId);
+        if (updatedSet) return updatedSet;
+      }
       const saved = await activeRepo.updateWorkoutSet(u.id, setId, patch);
       await refreshDataset();
       return saved;
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState],
   );
 
   const addExtraWorkoutSet = useCallback(
@@ -941,11 +1401,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const logBodyMeasurement = useCallback(
     async (input: LogBodyMeasurementInput, mutationId?: string) => {
       const u = requireUser();
-      const res = await activeRepo.logBodyMeasurement(u.id, mutationId ?? generateUuid(), input);
+      const mId = mutationId ?? generateUuid();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'log_body_measurement',
+          { input },
+          { mutationId: mId, label: `Misura corpo (${input.measure_date})`, currentDataset: dataset },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        showToast('Misura corpo salvata offline in coda.');
+        const created = queued.nextDataset?.bodyMeasurements[0];
+        if (created) return { measurement: created, deduplicated: false };
+      }
+      const res = await activeRepo.logBodyMeasurement(u.id, mId, input);
       await refreshDataset();
       return res;
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState, showToast],
   );
 
   const updateBodyMeasurement = useCallback(
@@ -1024,11 +1499,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const upsertDayActivity = useCallback(
     async (input: UpsertDayActivityInput) => {
       const u = requireUser();
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offlineNow) {
+        const queued = await queueOfflineMutation(
+          u.id,
+          'upsert_day_activity',
+          { input },
+          { label: `Attività: ${input.title}`, currentDataset: dataset },
+        );
+        if (queued.nextDataset) setDataset(queued.nextDataset);
+        await refreshQueueState(u.id);
+        const created = queued.nextDataset?.dayActivities[queued.nextDataset.dayActivities.length - 1];
+        if (created) return created;
+      }
       const saved = await activeRepo.upsertDayActivity(u.id, input);
       await refreshDataset();
       return saved;
     },
-    [requireUser, activeRepo, refreshDataset],
+    [requireUser, dataset, activeRepo, refreshDataset, refreshQueueState],
   );
 
   const deleteDayActivity = useCallback(
@@ -1313,6 +1801,115 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo, refreshDataset],
   );
 
+  // M5 callbacks: Web Push, Export Excel, Backup JSON, Ripristino, Cancellazione
+  const subscribeDevicePush = useCallback(
+    async (deviceLabel: string) => {
+      const u = requireUser();
+      const envStatus = getPushEnvironmentStatus();
+      const keys = await subscribeCurrentDevicePush(getWebPushPublicKey());
+      const saved = await activeRepo.upsertPushSubscription(u.id, {
+        endpoint: keys.endpoint,
+        p256dh: keys.p256dh,
+        auth: keys.auth,
+        device_label: deviceLabel.trim() || 'Questo dispositivo',
+        platform: envStatus.platform,
+        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 380) : null,
+      });
+      await refreshDataset();
+      return saved;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const unsubscribeDevicePush = useCallback(
+    async (subscriptionId: string) => {
+      const u = requireUser();
+      await unsubscribeCurrentDevicePush().catch(() => null);
+      await activeRepo.deletePushSubscription(u.id, subscriptionId);
+      await refreshDataset();
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const sendTestPush = useCallback(
+    async (subscriptionId?: string) => {
+      const u = requireUser();
+      return activeRepo.sendTestPushNotification(u.id, subscriptionId);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const exportExcelWorkbook = useCallback(() => {
+    if (!dataset) throw new Error('Nessun dato caricato da esportare.');
+    const bytes = buildUserExcelWorkbookBytes(dataset);
+    const dateSlug = todayIso.replace(/-/g, '');
+    return { fileName: `Ritmo_Export_${dateSlug}.xlsx`, bytes };
+  }, [dataset, todayIso]);
+
+  const exportJsonBackup = useCallback(
+    async (includeMedia: boolean) => {
+      const u = requireUser();
+      if (!dataset) throw new Error('Nessun dato caricato da salvare.');
+      const mediaEntries = includeMedia ? await listPrivateMediaEntries(u.id) : [];
+      const backup = await createVersionedBackup({
+        dataset,
+        includeMedia,
+        mediaEntries,
+      });
+      const jsonText = JSON.stringify(backup, null, 2);
+      const dateSlug = todayIso.replace(/-/g, '');
+      const suffix = includeMedia ? 'completo' : 'solo_dati';
+      return {
+        fileName: `Ritmo_Backup_v${backup.version}_${suffix}_${dateSlug}.json`,
+        backup,
+        jsonText,
+      };
+    },
+    [requireUser, dataset, todayIso],
+  );
+
+  const restoreJsonBackup = useCallback(
+    async (backup: RitmoBackupFile, mode: 'merge' | 'replace') => {
+      const u = requireUser();
+      const res = await activeRepo.restoreFromBackup(u.id, backup, mode);
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const purgeAppData = useCallback(
+    async (confirmationPhrase: string) => {
+      const u = requireUser();
+      const res = await activeRepo.purgeUserAppData(u.id, confirmationPhrase);
+      await refreshDataset();
+      return res;
+    },
+    [requireUser, activeRepo, refreshDataset],
+  );
+
+  const deleteAccount = useCallback(
+    async (confirmationPhrase: string, password?: string) => {
+      const u = requireUser();
+      const res = await activeRepo.deleteUserAccount(u.id, { confirmationPhrase, password });
+      if (u.mode === 'supabase') {
+        const client = getSupabaseClient();
+        if (client) await client.auth.signOut().catch(() => undefined);
+        localStorage.removeItem(OFFLINE_SUPABASE_HINT_KEY);
+      } else if (u.mode === 'guest_local') {
+        localStorage.removeItem(GUEST_SESSION_KEY);
+      } else {
+        localStorage.removeItem(LOCAL_SESSION_KEY);
+      }
+      setUser(null);
+      setDataset(null);
+      setPendingMutations([]);
+      setSyncConflicts([]);
+      return res;
+    },
+    [requireUser, activeRepo],
+  );
+
   const value: AppContextValue = {
     user,
     authLoading,
@@ -1330,7 +1927,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     todayIso,
     timezone,
     themePreference,
-    pendingMutationsCount,
+    pendingMutations,
+    pendingMutationsCount: pendingMutations.length,
+    syncConflicts,
+    isSyncing,
+    swUpdateAvailable,
+    applySwUpdate,
+    installPromptAvailable,
+    isStandalone,
+    triggerInstallPrompt,
+    guestMergeCandidate,
+    mergeGuestData,
+    discardGuestData,
+    deferGuestMerge,
     toasts,
     showToast,
     dismissToast,
@@ -1339,7 +1948,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     signUpWithEmail,
     sendPasswordReset,
     enterLocalSandbox,
+    enterGuestMode,
     logout,
+    syncNow,
+    resolveConflict,
     refreshDataset,
     updateProfile,
     setThemePreference,
@@ -1414,6 +2026,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateComment,
     deleteComment,
     copySharedRecipe,
+    subscribeDevicePush,
+    unsubscribeDevicePush,
+    sendTestPush,
+    exportExcelWorkbook,
+    exportJsonBackup,
+    restoreJsonBackup,
+    purgeAppData,
+    deleteAccount,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

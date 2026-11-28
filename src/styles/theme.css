@@ -262,11 +262,13 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 16px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 14px;
   font-size: 0.8rem;
   font-weight: 500;
   border-bottom: 1px solid var(--border);
+  max-width: 100%;
 }
 
 .status-strip.sandbox {
@@ -284,6 +286,7 @@ a {
 .page-content {
   flex: 1;
   width: 100%;
+  min-width: 0;
   max-width: 1120px;
   margin: 0 auto;
   padding: 16px 14px calc(var(--nav-height) + 28px + env(safe-area-inset-bottom, 0px));
@@ -413,19 +416,20 @@ a {
    CARDS, GRIDS, TYPOGRAPHY & CONTROLS
    ============================================================================ */
 
-.stack-xs { display: flex; flex-direction: column; gap: 6px; }
-.stack-sm { display: flex; flex-direction: column; gap: 10px; }
-.stack-md { display: flex; flex-direction: column; gap: 16px; }
-.stack-lg { display: flex; flex-direction: column; gap: 22px; }
+.stack-xs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.stack-sm { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.stack-md { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.stack-lg { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
 
-.row { display: flex; align-items: center; gap: 10px; }
-.row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.row-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.row-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 
 .grid-2 {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+  min-width: 0;
 }
 
 @media (min-width: 760px) {
@@ -436,8 +440,9 @@ a {
 
 .grid-today {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+  min-width: 0;
 }
 
 @media (min-width: 960px) {
@@ -453,6 +458,8 @@ a {
   border-radius: var(--radius-lg);
   padding: 16px;
   box-shadow: var(--shadow-card);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card-strong {
@@ -626,6 +633,7 @@ a {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .field label {
@@ -638,6 +646,8 @@ a {
 .select,
 .textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 44px;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
@@ -665,12 +675,43 @@ a {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .form-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 380px) {
+  .page-content {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .card {
+    padding: 13px 11px;
+  }
+
+  .form-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .form-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .btn {
+    padding: 0 12px;
+    font-size: 0.85rem;
+  }
+
+  .btn-sm {
+    padding: 0 10px;
+    font-size: 0.78rem;
+  }
 }
 
 /* Segmented Tabs */

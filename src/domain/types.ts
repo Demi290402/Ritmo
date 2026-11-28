@@ -269,14 +269,58 @@ export interface ImportJobRecord {
   created_at: string;
 }
 
+export type PendingMutationStatus =
+  | 'queued'
+  | 'syncing'
+  | 'conflict'
+  | 'auth_required'
+  | 'failed';
+
 export interface PendingMutation {
   mutation_id: string;
   user_id: string;
   mutation_type: string;
   payload: Record<string, unknown>;
+  entity_id?: string | null;
+  expected_revision?: number | null;
+  label?: string;
+  status?: PendingMutationStatus;
   created_at: string;
   attempts: number;
   last_error: string | null;
+}
+
+export interface SyncConflict {
+  id: string;
+  user_id: string;
+  mutation_id: string;
+  entity_type: 'purchase' | 'meal_log' | 'budget' | 'day_activity';
+  entity_id: string;
+  entity_label: string;
+  local_expected_revision: number | null;
+  server_revision: number | null;
+  local_summary: string;
+  server_summary: string;
+  local_payload: Record<string, unknown>;
+  server_snapshot: Record<string, unknown> | null;
+  detected_at: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  device_label: string;
+  platform: 'ios_pwa' | 'android_web' | 'desktop_web' | 'web';
+  user_agent: string | null;
+  is_active: boolean;
+  failure_count: number;
+  last_error: string | null;
+  last_sent_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 // =============================================================================
@@ -657,6 +701,8 @@ export interface UserDataset {
   sharedRecipeItems: SharedRecipeItem[];
   reactions: Reaction[];
   comments: Comment[];
+  // M5
+  pushSubscriptions?: PushSubscriptionRecord[];
   lastSyncedAt: string | null;
 }
 

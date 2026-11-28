@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, KeyRound, Mail, ShieldCheck, UserCheck } from 'lucide-react';
+import { ArrowRight, KeyRound, Mail, ShieldCheck, Smartphone, UserCheck } from 'lucide-react';
 import { RitmoLogo } from '../../components/RitmoLogo';
 import { LOCAL_SANDBOX_ACCOUNTS, useApp } from '../../app/AppContext';
 
@@ -13,6 +13,7 @@ export function LoginPage() {
     signUpWithEmail,
     sendPasswordReset,
     enterLocalSandbox,
+    enterGuestMode,
   } = useApp();
 
   const [mode, setMode] = useState<AuthMode>('login');
@@ -177,6 +178,21 @@ export function LoginPage() {
                 </button>
               )}
             </div>
+
+            <div className="stack-xs" style={{ paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+              <button
+                type="button"
+                className="btn btn-block"
+                onClick={() => void enterGuestMode()}
+              >
+                <Smartphone size={16} />
+                <span>Prova in modalità ospite locale</span>
+              </button>
+              <p className="muted" style={{ fontSize: '0.76rem', textAlign: 'center' }}>
+                Archivio isolato solo su questo dispositivo: al primo accesso potrai decidere con
+                anteprima se unire i dati nel tuo account.
+              </p>
+            </div>
           </>
         ) : (
           <div className="stack-md">
@@ -196,19 +212,28 @@ export function LoginPage() {
               </div>
               <p className="muted">
                 Ogni account locale usa un database IndexedDB separato e parte vuoto (nessun dato personale precaricato),
-                così puoi testare import Excel, piano, diario e isolamento tra due utenti senza fingere salvataggi cloud.
+                così puoi testare import Excel, piano, diario, condivisioni e isolamento senza fingere salvataggi cloud.
               </p>
               {LOCAL_SANDBOX_ACCOUNTS.map((acc, idx) => (
                 <button
                   key={acc.id}
                   type="button"
                   className={`btn ${idx === 0 ? 'btn-primary' : 'btn-soft'} btn-block`}
-                  onClick={() => enterLocalSandbox(acc.id)}
+                  onClick={() => void enterLocalSandbox(acc.id)}
                 >
                   <span>Entra come {acc.displayName}</span>
                   <ArrowRight size={16} />
                 </button>
               ))}
+
+              <button
+                type="button"
+                className="btn btn-block"
+                onClick={() => void enterGuestMode()}
+              >
+                <Smartphone size={16} />
+                <span>Continua come Ospite locale (unibile al login)</span>
+              </button>
             </div>
           </div>
         )}

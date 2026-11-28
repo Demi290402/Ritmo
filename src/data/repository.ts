@@ -30,6 +30,7 @@ import type {
   PlannedMeal,
   PrepState,
   Profile,
+  PushSubscriptionRecord,
   Purchase,
   PurchaseItem,
   PurchaseItemCategory,
@@ -53,6 +54,8 @@ import type {
   WorkoutTemplateExercise,
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
+import type { RitmoBackupFile } from '../export/backupManager';
+import type { RevisionCheckResult } from '../offline/syncEngine';
 import { DEFAULT_TIMEZONE } from '../domain/dates';
 import { DEFAULT_DAY_CATEGORIES } from '../domain/day';
 import { createDefaultSharingPreferences } from '../domain/social';
@@ -806,6 +809,48 @@ export interface RitmoRepository {
     sharedItemId: string,
     mutationId: string,
   ): Promise<{ recipe_id: string; ingredients_copied: number; new_foods_created: number; deduplicated: boolean }>;
+
+  // M5: Revisione conflitti (O04), Web Push per dispositivo (N02–N04), Ripristino backup (E02–E03) e Cancellazione (E04)
+  checkPurchaseRevision(
+    userId: string,
+    purchaseId: string,
+    expectedRevision: number | null,
+  ): Promise<RevisionCheckResult>;
+
+  upsertPushSubscription(
+    userId: string,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      device_label: string;
+      platform: PushSubscriptionRecord['platform'];
+      user_agent: string | null;
+    },
+  ): Promise<PushSubscriptionRecord>;
+
+  deletePushSubscription(userId: string, subscriptionId: string): Promise<void>;
+
+  sendTestPushNotification(
+    userId: string,
+    subscriptionId?: string,
+  ): Promise<{ ok: boolean; sent: number; failed: number; message: string }>;
+
+  restoreFromBackup(
+    userId: string,
+    backup: RitmoBackupFile,
+    mode: 'merge' | 'replace',
+  ): Promise<{ addedSummary: Record<string, number>; mediaRestored: number }>;
+
+  purgeUserAppData(
+    userId: string,
+    confirmationPhrase: string,
+  ): Promise<{ purged_app_data: boolean; account_retained: boolean }>;
+
+  deleteUserAccount(
+    userId: string,
+    input: { confirmationPhrase: string; password?: string },
+  ): Promise<{ deleted_account: boolean; storage_files_removed: number; message: string }>;
 }
 
 export function createEmptyUserDataset(userId: string, displayName = ''): UserDataset {
@@ -861,6 +906,7 @@ export function createEmptyUserDataset(userId: string, displayName = ''): UserDa
     sharedRecipeItems: [],
     reactions: [],
     comments: [],
+    pushSubscriptions: [],
     lastSyncedAt: now,
   };
 }

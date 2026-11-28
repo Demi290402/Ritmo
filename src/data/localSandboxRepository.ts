@@ -33,6 +33,7 @@ import type {
   PantryMovementReason,
   PlannedMeal,
   Profile,
+  PushSubscriptionRecord,
   Purchase,
   PurchaseItem,
   Reaction,
@@ -55,9 +56,17 @@ import type {
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
 import {
+  applyBackupToDataset,
+  base64ToBlob,
+  type RitmoBackupFile,
+} from '../export/backupManager';
+import type { RevisionCheckResult } from '../offline/syncEngine';
+import {
+  clearUserLocalCache,
   deletePrivateMediaBlob,
   generateUuid,
   getPrivateMediaBlob,
+  listPrivateMediaEntries,
   putPrivateMediaBlob,
   readAppliedMutation,
   readCachedDataset,
@@ -954,9 +963,14 @@ export class LocalSandboxRepository implements RitmoRepository {
 
     const ds = await this.ensureDataset(userId);
 
-    // Protezione doppio tap su stessa occorrenza pianificata (D01)
+    // Protezione doppio tap / riconciliazione ottimistica su stessa mutation_id (D01, O03)
+    const existingByMutation = ds.mealLogs.find((l) => l.client_mutation_id === mutationId);
+    const baseLogs = existingByMutation
+      ? ds.mealLogs.filter((l) => l.client_mutation_id !== mutationId)
+      : ds.mealLogs;
+
     if (input.planned_meal_id && !input.is_extra_portion) {
-      const existing = ds.mealLogs.find(
+      const existing = baseLogs.find(
         (l) => l.planned_meal_id === input.planned_meal_id && !l.is_extra_portion,
       );
       if (existing) {
@@ -1000,7 +1014,7 @@ export class LocalSandboxRepository implements RitmoRepository {
       items,
     };
 
-    await this.save(userId, { ...ds, mealLogs: [...ds.mealLogs, created] });
+    await this.save(userId, { ...ds, mealLogs: [...baseLogs, created] });
     await recordAppliedMutation(userId, mutationId, 'log_meal', { mealLog: created });
     return { mealLog: created, deduplicated: false };
   }
@@ -1054,7 +1068,10 @@ export class LocalSandboxRepository implements RitmoRepository {
       reverses_event_id: reversesEventId,
       client_mutation_id: mutationId,
     };
-    await this.save(userId, { ...ds, waterEvents: [...ds.waterEvents, event] });
+    await this.save(userId, {
+      ...ds,
+      waterEvents: [...ds.waterEvents.filter((w) => w.client_mutation_id !== mutationId), event],
+    });
     await recordAppliedMutation(userId, mutationId, 'record_water', { event });
     return { event, deduplicated: false };
   }
@@ -1179,7 +1196,7 @@ export class LocalSandboxRepository implements RitmoRepository {
     await this.save(userId, {
       ...ds,
       stores,
-      purchases: [purchase, ...ds.purchases],
+      purchases: [purchase, ...ds.purchases.filter((p) => p.client_mutation_id !== mutationId)],
       purchaseItems: [...ds.purchaseItems, ...newItems],
       pantryMovements: [...ds.pantryMovements, ...newMovements],
     });
@@ -1891,7 +1908,10 @@ export class LocalSandboxRepository implements RitmoRepository {
     // Invariante B03: `targets` resta assolutamente intatto
     await this.save(userId, {
       ...ds,
-      bodyMeasurements: [measurement, ...ds.bodyMeasurements],
+      bodyMeasurements: [
+        measurement,
+        ...ds.bodyMeasurements.filter((m) => m.client_mutation_id !== mutationId),
+      ],
     });
     await recordAppliedMutation(userId, mutationId, 'log_body_measurement', { measurement });
     return { measurement, deduplicated: false };
@@ -2985,5 +3005,265 @@ export class LocalSandboxRepository implements RitmoRepository {
     };
     await recordAppliedMutation(userId, mutationId, 'copy_shared_recipe', result);
     return { ...result, deduplicated: false };
+  }
+
+  // ===========================================================================
+  // M5: REVISIONI CONFLITTI (O04), PUSH PER DISPOSITIVO (N02–N04),
+  //     RIPRISTINO BACKUP (E02–E03) E CANCELLAZIONE DATI/ACCOUNT (E04)
+  // ===========================================================================
+
+  async checkPurchaseRevision(
+    userId: string,
+    purchaseId: string,
+    expectedRevision: number | null,
+  ): Promise<RevisionCheckResult> {
+    const ds = await this.ensureDataset(userId);
+    const existing = ds.purchases.find((p) => p.id === purchaseId && p.user_id === userId);
+    if (!existing) {
+      return { exists: false, conflict: true, reason: 'deleted_on_server' };
+    }
+    if (expectedRevision !== null && existing.revision !== expectedRevision) {
+      return {
+        exists: true,
+        conflict: true,
+        reason: 'revision_mismatch',
+        server_revision: existing.revision,
+        server_purchase: {
+          id: existing.id,
+          purchase_date: existing.purchase_date,
+          store_name_snapshot: existing.store_name_snapshot,
+          total_eur: existing.total_eur,
+          notes: existing.notes,
+          revision: existing.revision,
+          updated_at: existing.updated_at,
+        },
+      };
+    }
+    return { exists: true, conflict: false, server_revision: existing.revision };
+  }
+
+  async upsertPushSubscription(
+    userId: string,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      device_label: string;
+      platform: PushSubscriptionRecord['platform'];
+      user_agent: string | null;
+    },
+  ): Promise<PushSubscriptionRecord> {
+    const ds = await this.ensureDataset(userId);
+    const now = new Date().toISOString();
+    const list = ds.pushSubscriptions ?? [];
+    const existing = list.find((s) => s.endpoint === input.endpoint);
+    if (existing) {
+      const updated: PushSubscriptionRecord = {
+        ...existing,
+        p256dh: input.p256dh,
+        auth: input.auth,
+        device_label: input.device_label,
+        platform: input.platform,
+        user_agent: input.user_agent,
+        is_active: true,
+        failure_count: 0,
+        last_error: null,
+        updated_at: now,
+      };
+      await this.save(userId, {
+        ...ds,
+        pushSubscriptions: list.map((s) => (s.id === existing.id ? updated : s)),
+      });
+      return updated;
+    }
+    const created: PushSubscriptionRecord = {
+      id: generateUuid(),
+      user_id: userId,
+      endpoint: input.endpoint,
+      p256dh: input.p256dh,
+      auth: input.auth,
+      device_label: input.device_label || 'Dispositivo',
+      platform: input.platform,
+      user_agent: input.user_agent,
+      is_active: true,
+      failure_count: 0,
+      last_error: null,
+      last_sent_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    await this.save(userId, { ...ds, pushSubscriptions: [created, ...list] });
+    return created;
+  }
+
+  async deletePushSubscription(userId: string, subscriptionId: string): Promise<void> {
+    const ds = await this.ensureDataset(userId);
+    const list = ds.pushSubscriptions ?? [];
+    await this.save(userId, {
+      ...ds,
+      pushSubscriptions: list.filter((s) => s.id !== subscriptionId),
+    });
+  }
+
+  async sendTestPushNotification(): Promise<{
+    ok: boolean;
+    sent: number;
+    failed: number;
+    message: string;
+  }> {
+    return {
+      ok: false,
+      sent: 0,
+      failed: 0,
+      message:
+        'Invio Web Push reale non disponibile in modalità locale: richiede Supabase cloud + Edge Function ritmo-push-dispatch e chiavi VAPID configurate.',
+    };
+  }
+
+  async restoreFromBackup(
+    userId: string,
+    backup: RitmoBackupFile,
+    mode: 'merge' | 'replace',
+  ): Promise<{ addedSummary: Record<string, number>; mediaRestored: number }> {
+    const current = await this.ensureDataset(userId);
+    const { nextDataset, addedSummary } = applyBackupToDataset({
+      targetUserId: userId,
+      currentDataset: current,
+      backup,
+      mode,
+    });
+
+    if (mode === 'replace') {
+      // Pulisce eventuali vecchi media privati prima di ripristinare
+      const oldMedia = await listPrivateMediaEntries(userId);
+      for (const m of oldMedia) {
+        await deletePrivateMediaBlob(userId, m.storage_path);
+      }
+      // Spegne condivisioni sociali anche nel social hub locale (SPEC §13)
+      const hub = await readLocalSocialHub();
+      await writeLocalSocialHub({
+        ...hub,
+        sharingPreferences: hub.sharingPreferences.map((p) =>
+          p.user_id === userId ? createDefaultSharingPreferences(userId) : p,
+        ),
+        sharedItems: hub.sharedItems.filter((i) => i.owner_id !== userId),
+        sharedRecipeItems: hub.sharedRecipeItems.filter((i) => i.owner_id !== userId),
+      });
+    }
+
+    let mediaRestored = 0;
+    for (const m of backup.media) {
+      // Riassegna prefisso ownership storage_path al userId corrente
+      const suffix = m.storage_path.includes('/')
+        ? m.storage_path.slice(m.storage_path.indexOf('/') + 1)
+        : m.storage_path;
+      const targetPath = `${userId}/${suffix}`;
+      const blob = base64ToBlob(m.base64, m.mime_type);
+      await putPrivateMediaBlob(userId, targetPath, blob, m.mime_type);
+      mediaRestored += 1;
+    }
+
+    // Aggiorna eventuali percorsi storage nel dataset ripristinato per riflettere targetUserId
+    const remapPath = (p: string | null | undefined): string | null => {
+      if (!p) return null;
+      if (p.startsWith(`${userId}/`)) return p;
+      const idx = p.indexOf('/');
+      return idx >= 0 ? `${userId}/${p.slice(idx + 1)}` : `${userId}/${p}`;
+    };
+
+    const reownedMediaDataset: UserDataset = {
+      ...nextDataset,
+      recipes: nextDataset.recipes.map((r) => ({
+        ...r,
+        image_storage_path: remapPath(r.image_storage_path),
+      })),
+      mealLogs: nextDataset.mealLogs.map((ml) => ({
+        ...ml,
+        photo_storage_path: remapPath(ml.photo_storage_path),
+      })),
+      bodyPhotos: nextDataset.bodyPhotos.map((bp) => ({
+        ...bp,
+        storage_path: remapPath(bp.storage_path) ?? bp.storage_path,
+      })),
+      documents: nextDataset.documents.map((d) => ({
+        ...d,
+        storage_path: remapPath(d.storage_path),
+      })),
+    };
+
+    await this.save(userId, reownedMediaDataset);
+    return { addedSummary, mediaRestored };
+  }
+
+  async purgeUserAppData(
+    userId: string,
+    confirmationPhrase: string,
+  ): Promise<{ purged_app_data: boolean; account_retained: boolean }> {
+    if (confirmationPhrase.trim().toUpperCase() !== 'ELIMINA DATI') {
+      throw new Error('Frase di conferma non valida. Digita esattamente ELIMINA DATI.');
+    }
+    const existing = await this.ensureDataset(userId);
+    const media = await listPrivateMediaEntries(userId);
+    for (const m of media) {
+      await deletePrivateMediaBlob(userId, m.storage_path);
+    }
+    const hub = await readLocalSocialHub();
+    await writeLocalSocialHub({
+      ...hub,
+      socialProfiles: hub.socialProfiles.filter((p) => p.user_id !== userId),
+      sharingPreferences: hub.sharingPreferences.filter((p) => p.user_id !== userId),
+      friendRequests: hub.friendRequests.filter(
+        (r) => r.requester_id !== userId && r.recipient_id !== userId,
+      ),
+      friendships: hub.friendships.filter(
+        (f) => f.user_low_id !== userId && f.user_high_id !== userId,
+      ),
+      blocks: hub.blocks.filter((b) => b.blocker_id !== userId),
+      sharedItems: hub.sharedItems.filter((i) => i.owner_id !== userId),
+      sharedRecipeItems: hub.sharedRecipeItems.filter((i) => i.owner_id !== userId),
+      reactions: hub.reactions.filter((r) => r.user_id !== userId),
+      comments: hub.comments.filter((c) => c.author_id !== userId),
+    });
+
+    const fresh = createEmptyUserDataset(userId, existing.profile.display_name);
+    fresh.profile.onboarding_completed_at = new Date().toISOString();
+    await this.save(userId, fresh);
+    return { purged_app_data: true, account_retained: true };
+  }
+
+  async deleteUserAccount(
+    userId: string,
+    input: { confirmationPhrase: string; password?: string },
+  ): Promise<{ deleted_account: boolean; storage_files_removed: number; message: string }> {
+    if (input.confirmationPhrase.trim().toUpperCase() !== 'ELIMINA ACCOUNT') {
+      throw new Error('Frase di conferma non valida. Digita esattamente ELIMINA ACCOUNT.');
+    }
+    const media = await listPrivateMediaEntries(userId);
+    const removedCount = media.length;
+
+    const hub = await readLocalSocialHub();
+    await writeLocalSocialHub({
+      ...hub,
+      socialProfiles: hub.socialProfiles.filter((p) => p.user_id !== userId),
+      sharingPreferences: hub.sharingPreferences.filter((p) => p.user_id !== userId),
+      friendRequests: hub.friendRequests.filter(
+        (r) => r.requester_id !== userId && r.recipient_id !== userId,
+      ),
+      friendships: hub.friendships.filter(
+        (f) => f.user_low_id !== userId && f.user_high_id !== userId,
+      ),
+      blocks: hub.blocks.filter((b) => b.blocker_id !== userId),
+      sharedItems: hub.sharedItems.filter((i) => i.owner_id !== userId),
+      sharedRecipeItems: hub.sharedRecipeItems.filter((i) => i.owner_id !== userId),
+      reactions: hub.reactions.filter((r) => r.user_id !== userId),
+      comments: hub.comments.filter((c) => c.author_id !== userId),
+    });
+
+    await clearUserLocalCache(userId);
+    return {
+      deleted_account: true,
+      storage_files_removed: removedCount,
+      message: 'Account locale e archivio IndexedDB privato eliminati completamente.',
+    };
   }
 }

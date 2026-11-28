@@ -2,21 +2,14 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/theme.css';
 import { App } from './App';
+import { registerSafeServiceWorker } from './offline/pwaManager';
 
-// In sviluppo rimuove eventuali service worker residui per evitare cache obsolete;
-// in produzione registra il service worker shell.
-if ('serviceWorker' in navigator) {
-  if (import.meta.env.PROD) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
-    });
-  } else {
-    navigator.serviceWorker
-      .getRegistrations()
-      .then((regs) => regs.forEach((r) => void r.unregister()))
-      .catch(() => undefined);
-  }
-}
+// Service Worker con aggiornamento controllato dall'utente (O06 — mai perdita silenziosa di bozze)
+registerSafeServiceWorker({
+  onUpdateAvailable: () => {
+    window.dispatchEvent(new CustomEvent('ritmo:sw-update-available'));
+  },
+});
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

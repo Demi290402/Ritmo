@@ -9,9 +9,12 @@ import type {
   SharedRecipeItem,
   SharingPreferences,
   SocialProfile,
+  SyncConflict,
   UserBlock,
   UserDataset,
 } from '../domain/types';
+
+export const GUEST_LOCAL_USER_ID = 'guest-local-device';
 
 export interface LocalSocialHubState {
   socialProfiles: SocialProfile[];
@@ -86,6 +89,13 @@ export async function clearLocalSocialHub(): Promise<void> {
   await deleteDB(SOCIAL_HUB_DB_NAME);
 }
 
+export interface PrivateMediaEntry {
+  storage_path: string;
+  blob: Blob;
+  mime_type: string;
+  created_at: string;
+}
+
 interface RitmoUserDbSchema extends DBSchema {
   dataset: {
     key: string;
@@ -106,16 +116,15 @@ interface RitmoUserDbSchema extends DBSchema {
   };
   private_media: {
     key: string;
-    value: {
-      storage_path: string;
-      blob: Blob;
-      mime_type: string;
-      created_at: string;
-    };
+    value: PrivateMediaEntry;
+  };
+  sync_conflicts: {
+    key: string;
+    value: SyncConflict;
   };
 }
 
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const openHandles = new Map<string, Promise<IDBPDatabase<RitmoUserDbSchema>>>();
 
 export function getUserDbName(userId: string): string {
@@ -141,6 +150,9 @@ async function getUserDb(userId: string): Promise<IDBPDatabase<RitmoUserDbSchema
         }
         if (!db.objectStoreNames.contains('private_media')) {
           db.createObjectStore('private_media', { keyPath: 'storage_path' });
+        }
+        if (!db.objectStoreNames.contains('sync_conflicts')) {
+          db.createObjectStore('sync_conflicts', { keyPath: 'id' });
         }
       },
     });
@@ -205,6 +217,22 @@ export async function getPendingMutationCount(userId: string): Promise<number> {
   return db.count('pending_mutations');
 }
 
+export async function putSyncConflict(userId: string, conflict: SyncConflict): Promise<void> {
+  const db = await getUserDb(userId);
+  await db.put('sync_conflicts', conflict);
+}
+
+export async function listSyncConflicts(userId: string): Promise<SyncConflict[]> {
+  const db = await getUserDb(userId);
+  const all = await db.getAll('sync_conflicts');
+  return all.sort((a, b) => b.detected_at.localeCompare(a.detected_at));
+}
+
+export async function removeSyncConflict(userId: string, conflictId: string): Promise<void> {
+  const db = await getUserDb(userId);
+  await db.delete('sync_conflicts', conflictId);
+}
+
 export async function putPrivateMediaBlob(
   userId: string,
   storagePath: string,
@@ -229,14 +257,48 @@ export async function getPrivateMediaBlob(
   return rec ? { blob: rec.blob, mime_type: rec.mime_type } : null;
 }
 
+export async function listPrivateMediaEntries(userId: string): Promise<PrivateMediaEntry[]> {
+  const db = await getUserDb(userId);
+  return db.getAll('private_media');
+}
+
 export async function deletePrivateMediaBlob(userId: string, storagePath: string): Promise<void> {
   const db = await getUserDb(userId);
   await db.delete('private_media', storagePath);
 }
 
 /**
+ * Verifica se l'archivio ospite locale contiene dati applicativi reali da proporre per l'unione al login.
+ */
+export async function countDatasetEntities(dataset: UserDataset | null): Promise<number> {
+  if (!dataset) return 0;
+  return (
+    dataset.foods.length +
+    dataset.recipes.length +
+    dataset.plannedMeals.length +
+    dataset.mealLogs.length +
+    dataset.waterEvents.length +
+    dataset.purchases.length +
+    dataset.workoutTemplates.length +
+    dataset.workoutSessions.length +
+    dataset.cardioLogs.length +
+    dataset.bodyMeasurements.length +
+    dataset.dayActivities.length +
+    dataset.targets.length
+  );
+}
+
+export async function readGuestDatasetIfNonEmpty(): Promise<UserDataset | null> {
+  const guestData = await readCachedDataset(GUEST_LOCAL_USER_ID);
+  if (!guestData) return null;
+  const total = await countDatasetEntities(guestData);
+  return total > 0 ? guestData : null;
+}
+
+/**
  * Cancella completamente la cache IndexedDB privata di un utente (logout/cambio account P07).
- * La semplice rimozione del token Auth non basta: chiude l'handle e rimuove il database per utente.
+ * Svuota immediatamente tutti gli object store (così nessun dato sopravvive anche se deleteDB è bloccato),
+ * chiude l'handle e rimuove il database per utente con timeout di sicurezza anti-blocco browser.
  */
 export async function clearUserLocalCache(userId: string): Promise<void> {
   const dbName = getUserDbName(userId);
@@ -244,20 +306,40 @@ export async function clearUserLocalCache(userId: string): Promise<void> {
   if (existing) {
     try {
       const db = await existing;
+      try {
+        const stores = Array.from(db.objectStoreNames);
+        if (stores.length > 0) {
+          const tx = db.transaction(stores, 'readwrite');
+          for (const storeName of stores) {
+            tx.objectStore(storeName).clear();
+          }
+          await tx.done;
+        }
+      } catch {
+        // ignora errori di clear se il DB è già in chiusura
+      }
       db.close();
     } catch {
       // ignora errori di chiusura
     }
     openHandles.delete(dbName);
   }
-  await deleteDB(dbName);
+  await Promise.race([
+    deleteDB(dbName, {
+      blocked() {
+        // Evita attesa infinita se un altro tab/handle sta ancora chiudendo
+      },
+    }).catch(() => undefined),
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 600);
+    }),
+  ]);
 }
 
 export function generateUuid(): string {
   if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  // Fallback RFC4122 v4 deterministico via getRandomValues
   const bytes = new Uint8Array(16);
   globalThis.crypto.getRandomValues(bytes);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;

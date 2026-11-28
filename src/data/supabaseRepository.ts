@@ -31,6 +31,7 @@ import type {
   PantryMovementReason,
   PlannedMeal,
   Profile,
+  PushSubscriptionRecord,
   Purchase,
   PurchaseItem,
   Reaction,
@@ -52,7 +53,19 @@ import type {
   WorkoutTemplateExercise,
 } from '../domain/types';
 import type { ExcelImportPreview } from '../import/excelPlanParser';
-import { generateUuid, readCachedDataset, writeCachedDataset } from '../offline/idbStore';
+import {
+  applyBackupToDataset,
+  base64ToBlob,
+  type RitmoBackupFile,
+} from '../export/backupManager';
+import type { RevisionCheckResult } from '../offline/syncEngine';
+import {
+  clearUserLocalCache,
+  generateUuid,
+  putPrivateMediaBlob,
+  readCachedDataset,
+  writeCachedDataset,
+} from '../offline/idbStore';
 import {
   createEmptyUserDataset,
   DEFAULT_REMINDER_PREFERENCES,
@@ -265,6 +278,7 @@ export class SupabaseRepository implements RitmoRepository {
         sharedRecipeItemsRes,
         reactionsRes,
         commentsRes,
+        pushSubsRes,
       ] = await Promise.all([
         this.client.from('social_profiles').select('*'),
         this.client.from('sharing_preferences').select('*').eq('user_id', userId).maybeSingle(),
@@ -275,6 +289,7 @@ export class SupabaseRepository implements RitmoRepository {
         this.client.from('shared_recipe_items').select('*'),
         this.client.from('reactions').select('*'),
         this.client.from('comments').select('*').order('created_at', { ascending: true }),
+        this.client.from('push_subscriptions').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
       ]);
 
       const firstError = [
@@ -516,6 +531,9 @@ export class SupabaseRepository implements RitmoRepository {
             comments,
           };
         })(),
+        pushSubscriptions: !pushSubsRes.error
+          ? ((pushSubsRes.data ?? []) as PushSubscriptionRecord[])
+          : [],
         lastSyncedAt: new Date().toISOString(),
       };
 
@@ -2323,6 +2341,265 @@ export class SupabaseRepository implements RitmoRepository {
       ingredients_copied: res.ingredients_copied,
       new_foods_created: res.new_foods_created,
       deduplicated: Boolean(res.deduplicated),
+    };
+  }
+
+  // ===========================================================================
+  // M5: REVISIONI CONFLITTI (O04), WEB PUSH (N02–N04), BACKUP (E02–E03), DELETE (E04)
+  // ===========================================================================
+
+  async checkPurchaseRevision(
+    userId: string,
+    purchaseId: string,
+    expectedRevision: number | null,
+  ): Promise<RevisionCheckResult> {
+    const { data, error } = await this.client.rpc('ritmo_check_purchase_revision', {
+      p_purchase_id: purchaseId,
+      p_expected_revision: expectedRevision,
+    });
+    if (!error && data) {
+      return data as RevisionCheckResult;
+    }
+    // Fallback SELECT RLS owner-only se la RPC M5 non è ancora stata applicata sul DB remoto
+    const { data: row, error: selErr } = await this.client
+      .from('purchases')
+      .select('id, purchase_date, store_name_snapshot, total_eur, notes, revision, updated_at')
+      .eq('id', purchaseId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (selErr) throw selErr;
+    if (!row) return { exists: false, conflict: true, reason: 'deleted_on_server' };
+    const rev = Number(row.revision ?? 1);
+    if (expectedRevision !== null && rev !== expectedRevision) {
+      return {
+        exists: true,
+        conflict: true,
+        reason: 'revision_mismatch',
+        server_revision: rev,
+        server_purchase: {
+          id: String(row.id),
+          purchase_date: String(row.purchase_date),
+          store_name_snapshot: String(row.store_name_snapshot),
+          total_eur: toNum(row.total_eur),
+          notes: (row.notes as string | null) ?? null,
+          revision: rev,
+          updated_at: String(row.updated_at),
+        },
+      };
+    }
+    return { exists: true, conflict: false, server_revision: rev };
+  }
+
+  async upsertPushSubscription(
+    userId: string,
+    input: {
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      device_label: string;
+      platform: PushSubscriptionRecord['platform'];
+      user_agent: string | null;
+    },
+  ): Promise<PushSubscriptionRecord> {
+    const { data, error } = await this.client.rpc('ritmo_upsert_push_subscription', {
+      p_endpoint: input.endpoint,
+      p_p256dh: input.p256dh,
+      p_auth: input.auth,
+      p_device_label: input.device_label,
+      p_platform: input.platform,
+      p_user_agent: input.user_agent,
+    });
+    if (!error && data) return data as PushSubscriptionRecord;
+
+    const { data: upserted, error: upErr } = await this.client
+      .from('push_subscriptions')
+      .upsert(
+        {
+          user_id: userId,
+          endpoint: input.endpoint,
+          p256dh: input.p256dh,
+          auth: input.auth,
+          device_label: input.device_label,
+          platform: input.platform,
+          user_agent: input.user_agent,
+          is_active: true,
+        },
+        { onConflict: 'user_id,endpoint' },
+      )
+      .select('*')
+      .single();
+    if (upErr) throw upErr;
+    return upserted as PushSubscriptionRecord;
+  }
+
+  async deletePushSubscription(userId: string, subscriptionId: string): Promise<void> {
+    const { error } = await this.client
+      .from('push_subscriptions')
+      .delete()
+      .eq('id', subscriptionId)
+      .eq('user_id', userId);
+    if (error) throw error;
+  }
+
+  async sendTestPushNotification(
+    _userId: string,
+    subscriptionId?: string,
+  ): Promise<{ ok: boolean; sent: number; failed: number; message: string }> {
+    const { data, error } = await this.client.functions.invoke('ritmo-push-dispatch', {
+      body: { mode: 'test', subscription_id: subscriptionId },
+    });
+    if (error) {
+      return {
+        ok: false,
+        sent: 0,
+        failed: 0,
+        message:
+          'Edge Function ritmo-push-dispatch non ancora configurata o chiavi VAPID assenti sul server (richiede configurazione).',
+      };
+    }
+    const res = data as { ok?: boolean; sent?: number; failed?: number; error?: string };
+    return {
+      ok: Boolean(res?.ok),
+      sent: Number(res?.sent ?? 0),
+      failed: Number(res?.failed ?? 0),
+      message: res?.ok
+        ? `Notifica di test inviata a ${res.sent ?? 1} dispositivo/i.`
+        : (res?.error ?? 'Invio push non riuscito.'),
+    };
+  }
+
+  async restoreFromBackup(
+    userId: string,
+    backup: RitmoBackupFile,
+    mode: 'merge' | 'replace',
+  ): Promise<{ addedSummary: Record<string, number>; mediaRestored: number }> {
+    const current = await this.loadDataset(userId);
+    if (mode === 'replace') {
+      await this.purgeUserAppData(userId, 'ELIMINA DATI');
+    }
+
+    const { nextDataset, addedSummary } = applyBackupToDataset({
+      targetUserId: userId,
+      currentDataset: mode === 'replace' ? createEmptyUserDataset(userId, current.profile.display_name) : current,
+      backup,
+      mode,
+    });
+
+    // Upsert idempotente in ordine di dipendenza (sempre con user_id = userId verificato da RLS)
+    const upsertBatch = async (table: string, rows: Array<Record<string, unknown>>) => {
+      if (rows.length === 0) return;
+      const { error } = await this.client.from(table).upsert(rows, { onConflict: 'id' });
+      if (error && error.code !== 'PGRST205' && error.code !== '42P01') {
+        throw error;
+      }
+    };
+
+    await this.updateProfile(userId, {
+      display_name: nextDataset.profile.display_name,
+      timezone: nextDataset.profile.timezone,
+      height_cm: nextDataset.profile.height_cm,
+      birth_year: nextDataset.profile.birth_year,
+      activity_level: nextDataset.profile.activity_level,
+      descriptive_goal: nextDataset.profile.descriptive_goal,
+      custom_day_categories_json: nextDataset.profile.custom_day_categories_json,
+      reminder_preferences_json: nextDataset.profile.reminder_preferences_json,
+      onboarding_completed_at: nextDataset.profile.onboarding_completed_at,
+    });
+
+    await upsertBatch('nutrition_targets', nextDataset.targets as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('foods', nextDataset.foods as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('recipes', nextDataset.recipes as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('recipe_ingredients', nextDataset.recipeIngredients as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('meal_plans', nextDataset.mealPlans as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('planned_meals', nextDataset.plannedMeals as unknown as Array<Record<string, unknown>>);
+    await upsertBatch(
+      'meal_logs',
+      nextDataset.mealLogs.map(({ items: _items, ...rest }) => rest) as unknown as Array<Record<string, unknown>>,
+    );
+    await upsertBatch('water_events', nextDataset.waterEvents as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('stores', nextDataset.stores as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('purchases', nextDataset.purchases as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('purchase_items', nextDataset.purchaseItems as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('pantry_movements', nextDataset.pantryMovements as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('monthly_budgets', nextDataset.monthlyBudgets as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('exercises', nextDataset.exercises as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('workout_templates', nextDataset.workoutTemplates as unknown as Array<Record<string, unknown>>);
+    await upsertBatch(
+      'workout_template_exercises',
+      nextDataset.workoutTemplateExercises as unknown as Array<Record<string, unknown>>,
+    );
+    await upsertBatch('workout_sessions', nextDataset.workoutSessions as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('workout_sets', nextDataset.workoutSets as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('cardio_logs', nextDataset.cardioLogs as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('body_measurements', nextDataset.bodyMeasurements as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('body_photos', nextDataset.bodyPhotos as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('day_templates', nextDataset.dayTemplates as unknown as Array<Record<string, unknown>>);
+    await upsertBatch('day_activities', nextDataset.dayActivities as unknown as Array<Record<string, unknown>>);
+
+    let mediaRestored = 0;
+    for (const m of backup.media) {
+      const suffix = m.storage_path.includes('/')
+        ? m.storage_path.slice(m.storage_path.indexOf('/') + 1)
+        : m.storage_path;
+      const targetPath = `${userId}/${suffix}`;
+      const blob = base64ToBlob(m.base64, m.mime_type);
+      await putPrivateMediaBlob(userId, targetPath, blob, m.mime_type);
+      await this.client.storage.from('ritmo-media').upload(targetPath, blob, {
+        contentType: m.mime_type,
+        upsert: true,
+      });
+      mediaRestored += 1;
+    }
+
+    await writeCachedDataset(userId, nextDataset);
+    return { addedSummary, mediaRestored };
+  }
+
+  async purgeUserAppData(
+    userId: string,
+    confirmationPhrase: string,
+  ): Promise<{ purged_app_data: boolean; account_retained: boolean }> {
+    const { data, error } = await this.client.rpc('ritmo_purge_user_app_data', {
+      p_confirmation_phrase: confirmationPhrase,
+    });
+    if (error) throw error;
+    await clearUserLocalCache(userId);
+    const res = data as { purged_app_data?: boolean; account_retained?: boolean } | null;
+    return {
+      purged_app_data: Boolean(res?.purged_app_data ?? true),
+      account_retained: Boolean(res?.account_retained ?? true),
+    };
+  }
+
+  async deleteUserAccount(
+    userId: string,
+    input: { confirmationPhrase: string; password?: string },
+  ): Promise<{ deleted_account: boolean; storage_files_removed: number; message: string }> {
+    const { data, error } = await this.client.functions.invoke('ritmo-delete-account', {
+      body: {
+        confirmation_phrase: input.confirmationPhrase,
+        password: input.password || undefined,
+      },
+    });
+    if (error) {
+      throw new Error(
+        'Endpoint server ritmo-delete-account non raggiungibile o non configurato sul backend. Nessuna cancellazione simulata.',
+      );
+    }
+    const res = data as {
+      ok?: boolean;
+      deleted_account?: boolean;
+      storage_files_removed?: number;
+      error?: string;
+    };
+    if (!res?.ok || !res.deleted_account) {
+      throw new Error(res?.error ?? 'Cancellazione account non autorizzata o non riuscita.');
+    }
+    await clearUserLocalCache(userId);
+    return {
+      deleted_account: true,
+      storage_files_removed: Number(res.storage_files_removed ?? 0),
+      message: 'Account Auth, file Storage e tutti i dati sono stati eliminati dal server.',
     };
   }
 }

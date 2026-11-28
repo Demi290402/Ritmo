@@ -1,27 +1,56 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Bell,
+  BellOff,
+  CheckCircle2,
   Download,
+  FileSpreadsheet,
   History,
   LogOut,
   Monitor,
   Moon,
   Plus,
+  RefreshCw,
+  Send,
   Shield,
+  Smartphone,
   Sun,
   Tag,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
 import { LOCAL_SANDBOX_ACCOUNTS, useApp } from '../../app/AppContext';
+import { BottomSheet } from '../../components/BottomSheet';
+import { SyncConflictSheet } from '../../components/SyncConflictSheet';
 import { DEFAULT_REMINDER_PREFERENCES } from '../../data/repository';
 import { DEFAULT_DAY_CATEGORIES } from '../../domain/day';
 import { formatItalianShortDate } from '../../domain/format-date-helper';
 import { formatNumber } from '../../domain/format';
 import { checkTargetCoherence } from '../../domain/nutrition';
 import type { ReminderPreferences, ThemePreference } from '../../domain/types';
+import {
+  parseAndPreviewBackup,
+  type BackupRestorePreview,
+} from '../../export/backupManager';
+import {
+  detectDevicePlatform,
+  getInstallInstructions,
+  getPushEnvironmentStatus,
+} from '../../offline/pwaManager';
+
+function triggerFileDownload(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export function ProfilePage() {
   const {
@@ -29,14 +58,31 @@ export function ProfilePage() {
     dataset,
     activeTarget,
     todayIso,
+    isOnline,
     repositoryMode,
     themePreference,
+    pendingMutations,
     pendingMutationsCount,
+    syncConflicts,
+    isSyncing,
+    installPromptAvailable,
+    isStandalone,
+    triggerInstallPrompt,
+    syncNow,
+    resolveConflict,
     updateProfile,
     setThemePreference,
     saveTarget,
     enterLocalSandbox,
     logout,
+    subscribeDevicePush,
+    unsubscribeDevicePush,
+    sendTestPush,
+    exportExcelWorkbook,
+    exportJsonBackup,
+    restoreJsonBackup,
+    purgeAppData,
+    deleteAccount,
     showToast,
   } = useApp();
 
@@ -60,19 +106,39 @@ export function ProfilePage() {
   const [dayCategories, setDayCategories] = useState<string[]>([...DEFAULT_DAY_CATEGORIES]);
   const [newCategory, setNewCategory] = useState('');
 
-  // Preferenze promemoria (salvate nel profilo; invio push server ad app chiusa in M5)
+  // Preferenze promemoria + Web Push per dispositivo (M5 N02–N04)
   const [reminders, setReminders] = useState<ReminderPreferences>({
     ...DEFAULT_REMINDER_PREFERENCES,
   });
+  const [deviceLabel, setDeviceLabel] = useState('Questo dispositivo');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushStatusNote, setPushStatusNote] = useState<string | null>(null);
+
+  // Export & Backup ripristinabile (M5 E01–E03)
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const [restorePreview, setRestorePreview] = useState<BackupRestorePreview | null>(null);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+
+  // Conflitti sincronizzazione (O04)
+  const [conflictSheetOpen, setConflictSheetOpen] = useState(false);
+
+  // Cancellazione dati applicativi vs intero account (M5 E04)
+  const [deleteDialogMode, setDeleteDialogMode] = useState<'app_data' | 'full_account' | null>(null);
+  const [deletePhrase, setDeletePhrase] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingTarget, setSavingTarget] = useState(false);
   const [savingReminders, setSavingReminders] = useState(false);
 
-  const browserNotificationStatus =
-    typeof window !== 'undefined' && 'Notification' in window
-      ? Notification.permission
-      : 'unsupported';
+  const platform = useMemo(() => detectDevicePlatform(), []);
+  const installGuide = useMemo(() => getInstallInstructions(platform), [platform]);
+  const pushEnv = getPushEnvironmentStatus();
+  const pushDevices = dataset?.pushSubscriptions ?? [];
 
   useEffect(() => {
     if (!dataset) return;
@@ -207,12 +273,128 @@ export function ProfilePage() {
     }
   }
 
+  async function handleEnableDevicePush() {
+    setPushBusy(true);
+    setPushStatusNote(null);
+    try {
+      await subscribeDevicePush(deviceLabel);
+      setPushStatusNote('Dispositivo registrato per ricevere Web Push reali.');
+      showToast('Dispositivo registrato per le notifiche Web Push.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Attivazione push non riuscita.';
+      setPushStatusNote(msg);
+      showToast(msg, 'error');
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleTestPush(subscriptionId?: string) {
+    setPushBusy(true);
+    setPushStatusNote(null);
+    try {
+      const res = await sendTestPush(subscriptionId);
+      setPushStatusNote(res.message);
+      showToast(res.message, res.ok ? 'default' : 'error');
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  function handleExportExcel() {
+    try {
+      const { fileName, bytes } = exportExcelWorkbook();
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      triggerFileDownload(blob, fileName);
+      showToast(`Export Excel scaricato (${fileName}).`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Export Excel non riuscito.', 'error');
+    }
+  }
+
+  async function handleExportJson(includeMedia: boolean) {
+    setExportBusy(true);
+    try {
+      const { fileName, backup, jsonText } = await exportJsonBackup(includeMedia);
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      triggerFileDownload(blob, fileName);
+      showToast(`${backup.media_declaration} scaricato.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Backup JSON non riuscito.', 'error');
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  async function handleSelectBackupFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const preview = parseAndPreviewBackup(text, dataset);
+      setRestoreMode('merge');
+      setRestorePreview(preview);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'File di backup non valido.', 'error');
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!restorePreview) return;
+    setRestoreBusy(true);
+    try {
+      const res = await restoreJsonBackup(restorePreview.backup, restoreMode);
+      const totalAdded = Object.values(res.addedSummary).reduce((acc, n) => acc + n, 0);
+      setRestorePreview(null);
+      showToast(
+        restoreMode === 'merge'
+          ? `Backup unito (${totalAdded} nuovi elementi, ${res.mediaRestored} file media; nessun duplicato).`
+          : `Backup ripristinato in sostituzione (${res.mediaRestored} file media).`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Ripristino backup non riuscito.', 'error');
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+
+  async function handleExecuteDeletion(e: FormEvent) {
+    e.preventDefault();
+    if (!deleteDialogMode) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      if (deleteDialogMode === 'app_data') {
+        await purgeAppData(deletePhrase);
+        setDeleteDialogMode(null);
+        setDeletePhrase('');
+        showToast('Tutti i tuoi dati applicativi sono stati eliminati. Il tuo account rimane attivo.');
+      } else {
+        const res = await deleteAccount(deletePhrase, deletePassword || undefined);
+        setDeleteDialogMode(null);
+        setDeletePhrase('');
+        setDeletePassword('');
+        showToast(res.message);
+      }
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Operazione non riuscita.');
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
   return (
     <div className="stack-md">
       <div className="stack-xs">
         <h1 className="page-title">Profilo e impostazioni</h1>
         <p className="subtitle">
-          Dati personali privati, obiettivi manuali versionati, categorie Giornata, preferenze promemoria, tema e sessione.
+          Dati privati, obiettivi manuali, PWA e sincronizzazione offline, Web Push, export Excel,
+          backup ripristinabile e controllo dell&apos;account.
         </p>
       </div>
 
@@ -449,32 +631,208 @@ export function ProfilePage() {
         </form>
       </section>
 
-      {/* Preferenze promemoria e stato dispositivi */}
+      {/* PWA: Installazione guidata & Sincronizzazione Offline (N01, O01–O06) */}
+      <section className="card stack-sm">
+        <div className="row-between" style={{ flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 8 }}>
+            <Smartphone size={18} color="var(--forest)" />
+            <h2 className="card-title">App installabile (PWA) e Offline</h2>
+          </div>
+          <span className={`badge ${isStandalone ? 'badge-forest' : 'badge-amber'}`}>
+            {isStandalone ? 'Aperta come app installata' : 'Browser web'}
+          </span>
+        </div>
+
+        {installPromptAvailable && !isStandalone && (
+          <div className="callout callout-forest row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <span>Questo browser supporta l&apos;installazione diretta di Ritmo.</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => void triggerInstallPrompt()}
+            >
+              <Download size={15} /> Installa Ritmo
+            </button>
+          </div>
+        )}
+
+        <div className="callout stack-xs">
+          <strong>{installGuide.title}</strong>
+          <ol style={{ margin: '4px 0 0 18px', padding: 0, fontSize: '0.84rem' }}>
+            {installGuide.steps.map((step, i) => (
+              <li key={i} style={{ marginBottom: 3 }}>
+                {step}
+              </li>
+            ))}
+          </ol>
+          <p className="muted" style={{ fontSize: '0.78rem', marginTop: 4 }}>
+            {installGuide.note}
+          </p>
+        </div>
+
+        <div className="callout stack-xs">
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <strong>Stato sincronizzazione e coda offline</strong>
+            <span className={`badge ${isOnline ? 'badge-forest' : 'badge-amber'}`}>
+              {isOnline ? 'Online' : 'Offline'}
+            </span>
+          </div>
+          <p className="muted tnum" style={{ fontSize: '0.82rem' }}>
+            Ultima sincronizzazione:{' '}
+            <strong>
+              {dataset?.lastSyncedAt
+                ? new Date(dataset.lastSyncedAt).toLocaleString('it-IT')
+                : 'nessuna'}
+            </strong>{' '}
+            · Operazioni in coda: <strong>{pendingMutationsCount}</strong> · Conflitti:{' '}
+            <strong>{syncConflicts.length}</strong>
+          </p>
+
+          {pendingMutations.length > 0 && (
+            <div className="stack-xs" style={{ marginTop: 4 }}>
+              {pendingMutations.slice(0, 5).map((m) => (
+                <div key={m.mutation_id} className="row-between" style={{ fontSize: '0.8rem' }}>
+                  <span>{m.label ?? m.mutation_type}</span>
+                  <span className="badge">{m.status ?? 'queued'}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="row-wrap" style={{ marginTop: 4 }}>
+            <button
+              type="button"
+              className="btn btn-soft btn-sm"
+              disabled={!isOnline || isSyncing}
+              onClick={() => void syncNow()}
+            >
+              <RefreshCw size={14} />
+              <span>{isSyncing ? 'Sincronizzazione...' : 'Sincronizza ora'}</span>
+            </button>
+            {syncConflicts.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => setConflictSheetOpen(true)}
+              >
+                <AlertTriangle size={14} />
+                <span>Risolvi {syncConflicts.length} conflitti</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Promemoria e Web Push per dispositivo (N02–N04) */}
       <form onSubmit={handleSaveReminders} className="card stack-sm">
         <div className="row-between" style={{ flexWrap: 'wrap' }}>
           <div className="row" style={{ gap: 8 }}>
             <Bell size={18} color="var(--forest)" />
-            <h2 className="card-title">Promemoria e notifiche</h2>
+            <h2 className="card-title">Promemoria e notifiche Web Push</h2>
           </div>
-          <span className="badge badge-amber">Invio push server in M5</span>
+          <span
+            className={`badge ${
+              pushEnv.permission === 'granted' && pushDevices.length > 0
+                ? 'badge-forest'
+                : 'badge-amber'
+            }`}
+          >
+            {pushEnv.permission === 'granted' && pushDevices.length > 0
+              ? `${pushDevices.length} dispositiv${pushDevices.length === 1 ? 'o' : 'i'} registrati`
+              : pushEnv.permission === 'denied'
+                ? 'Permesso negato'
+                : !pushEnv.supported
+                  ? 'Browser non supportato'
+                  : !pushEnv.vapidPublicKeyConfigured
+                    ? 'Richiede chiave VAPID'
+                    : 'Non attive su questo dispositivo'}
+          </span>
         </div>
 
-        <div className="callout">
-          Permesso browser su questo dispositivo:{' '}
-          <strong>
-            {browserNotificationStatus === 'granted'
-              ? 'Consentito'
-              : browserNotificationStatus === 'denied'
-                ? 'Negato dal browser'
-                : browserNotificationStatus === 'default'
-                  ? 'Non ancora richiesto'
-                  : 'Non supportato'}
-          </strong>
-          . Qui salvi i tuoi orari preferiti nel profilo; l&apos;attivazione Web Push reale ad app chiusa
-          (chiavi VAPID e scheduler server) verrà collegata in M5 senza simulazioni con timer di pagina.
+        <div className="callout stack-xs">
+          <div>
+            Permesso browser:{' '}
+            <strong>
+              {pushEnv.permission === 'granted'
+                ? 'Consentito'
+                : pushEnv.permission === 'denied'
+                  ? 'Negato dal browser'
+                  : pushEnv.permission === 'default'
+                    ? 'Non ancora richiesto'
+                    : 'Non supportato'}
+            </strong>
+            {' · '}Chiave VAPID frontend:{' '}
+            <strong>{pushEnv.vapidPublicKeyConfigured ? 'Configurata' : 'Assente'}</strong>
+          </div>
+          {pushEnv.requiresIosHomeScreen && (
+            <div style={{ color: 'var(--amber)' }}>
+              Su iPhone/iPad le notifiche Web Push funzionano solo dopo aver aggiunto Ritmo alla
+              Schermata Home e aprendola da lì.
+            </div>
+          )}
+          <div className="muted" style={{ fontSize: '0.8rem' }}>
+            Ritmo non usa finti timer di pagina per promettere promemoria ad app chiusa: la consegna
+            reale passa dallo scheduler server (<code>ritmo-push-dispatch</code>) con deduplica per
+            occorrenza e senza garanzia al secondo.
+          </div>
         </div>
 
-        <div className="stack-xs">
+        {/* Registrazione dispositivo esplicita (consenso solo su click) */}
+        <div className="row-wrap" style={{ gap: 8 }}>
+          <input
+            className="input"
+            aria-label="Etichetta di questo dispositivo"
+            style={{ flex: '1 1 180px' }}
+            value={deviceLabel}
+            onChange={(e) => setDeviceLabel(e.target.value)}
+            placeholder="Es. Telefono personale"
+          />
+          <button
+            type="button"
+            className="btn btn-soft btn-sm"
+            disabled={pushBusy || !pushEnv.supported || pushEnv.permission === 'denied'}
+            onClick={() => void handleEnableDevicePush()}
+          >
+            <Bell size={15} />
+            <span>Attiva su questo dispositivo</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={pushBusy}
+            onClick={() => void handleTestPush()}
+          >
+            <Send size={14} />
+            <span>Test invio</span>
+          </button>
+        </div>
+
+        {pushStatusNote && <div className="callout callout-amber">{pushStatusNote}</div>}
+
+        {pushDevices.length > 0 && (
+          <div className="stack-xs">
+            <strong style={{ fontSize: '0.84rem' }}>Dispositivi registrati ({pushDevices.length})</strong>
+            {pushDevices.map((dev) => (
+              <div key={dev.id} className="callout row-between" style={{ padding: '8px 12px' }}>
+                <div>
+                  <strong style={{ fontSize: '0.85rem' }}>{dev.device_label}</strong>
+                  <div className="muted" style={{ fontSize: '0.75rem' }}>
+                    {dev.platform} · {dev.is_active ? 'Attivo' : 'Disattivato'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void unsubscribeDevicePush(dev.id)}
+                >
+                  <BellOff size={14} /> Revoca
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="stack-xs" style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
           <label className="row" style={{ cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -589,31 +947,171 @@ export function ProfilePage() {
         </div>
       </section>
 
-      {/* Export, backup e inviti (stato trasparente M5) */}
+      {/* Export Excel, Backup JSON versionato e Ripristino con anteprima (E01–E03) */}
       <section className="card stack-sm">
-        <div className="row-between">
-          <div className="row" style={{ gap: 8 }}>
-            <Download size={18} color="var(--forest)" />
-            <h2 className="card-title">Export, Backup JSON e Account</h2>
-          </div>
-          <span className="badge">M5</span>
+        <div className="row" style={{ gap: 8 }}>
+          <Download size={18} color="var(--forest)" />
+          <h2 className="card-title">Export Excel e Backup JSON ripristinabile</h2>
         </div>
-        <p className="muted">
-          Esportazione Excel protetta da formula-injection (E01), backup JSON versionato ripristinabile (E02–E03)
-          e cancellazione account server con riautenticazione (E04) saranno attivati in M5. Codice amico e link
-          invito con consenso esplicito sono già attivi nella sezione <strong>Amici</strong>.
+
+        <p className="muted" style={{ fontSize: '0.84rem' }}>
+          Esporta solo i tuoi dati privati (zero credenziali o dati degli amici). Le celle testuali
+          in Excel sono protette contro l&apos;esecuzione di formule (<code>=</code>, <code>+</code>,{' '}
+          <code>-</code>, <code>@</code>).
         </p>
+
+        <div className="row-wrap" style={{ gap: 8 }}>
+          <button type="button" className="btn btn-soft btn-sm" onClick={handleExportExcel}>
+            <FileSpreadsheet size={15} /> Scarica Excel (.xlsx)
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-soft btn-sm"
+            disabled={exportBusy}
+            onClick={() => void handleExportJson(true)}
+          >
+            <Download size={15} /> Backup JSON completo (dati + media)
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={exportBusy}
+            onClick={() => void handleExportJson(false)}
+          >
+            <Download size={15} /> Backup JSON leggero (media esclusi)
+          </button>
+
+          <input
+            ref={backupInputRef}
+            id="restore-backup-input"
+            type="file"
+            accept=".json,application/json"
+            onChange={(e) => void handleSelectBackupFile(e)}
+            style={{ position: 'absolute', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
+          />
+          <label htmlFor="restore-backup-input" className="btn btn-primary btn-sm" style={{ cursor: 'pointer' }}>
+            <Upload size={15} /> Ripristina da Backup JSON
+          </label>
+        </div>
+
+        {/* Anteprima ripristino backup (E02, E03) */}
+        {restorePreview && (
+          <div className="callout callout-forest stack-sm">
+            <div className="row-between" style={{ flexWrap: 'wrap' }}>
+              <strong>Anteprima backup v{restorePreview.backup.version}</strong>
+              <span className="badge badge-forest">{restorePreview.backup.media_declaration}</span>
+            </div>
+
+            <div className="kpi-grid kpi-grid-4">
+              <div className="kpi-box">
+                <span className="kpi-label">Alimenti · Ricette</span>
+                <span className="kpi-value">
+                  {restorePreview.backup.counts.foods} · {restorePreview.backup.counts.recipes}
+                </span>
+                <span className="muted" style={{ fontSize: '0.72rem' }}>
+                  +{restorePreview.newCountsIfMerge.foods} / +{restorePreview.newCountsIfMerge.recipes} nuovi
+                </span>
+              </div>
+              <div className="kpi-box">
+                <span className="kpi-label">Piano · Diario</span>
+                <span className="kpi-value">
+                  {restorePreview.backup.counts.plannedMeals} · {restorePreview.backup.counts.mealLogs}
+                </span>
+                <span className="muted" style={{ fontSize: '0.72rem' }}>
+                  +{restorePreview.newCountsIfMerge.plannedMeals} / +{restorePreview.newCountsIfMerge.mealLogs} nuovi
+                </span>
+              </div>
+              <div className="kpi-box">
+                <span className="kpi-label">Acquisti · Allenam.</span>
+                <span className="kpi-value">
+                  {restorePreview.backup.counts.purchases} · {restorePreview.backup.counts.workoutSessions}
+                </span>
+                <span className="muted" style={{ fontSize: '0.72rem' }}>
+                  +{restorePreview.newCountsIfMerge.purchases} / +{restorePreview.newCountsIfMerge.workoutSessions} nuovi
+                </span>
+              </div>
+              <div className="kpi-box">
+                <span className="kpi-label">Misure · Media</span>
+                <span className="kpi-value">
+                  {restorePreview.backup.counts.bodyMeasurements} · {restorePreview.backup.counts.mediaFiles}
+                </span>
+                <span className="muted" style={{ fontSize: '0.72rem' }}>
+                  +{restorePreview.newCountsIfMerge.bodyMeasurements} misure nuove
+                </span>
+              </div>
+            </div>
+
+            {restorePreview.warnings.map((w, i) => (
+              <div key={i} className="muted" style={{ fontSize: '0.8rem' }}>
+                • {w}
+              </div>
+            ))}
+
+            <div className="stack-xs">
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="restore-mode"
+                  checked={restoreMode === 'merge'}
+                  onChange={() => setRestoreMode('merge')}
+                />
+                <span>
+                  <strong>Unisci (deduplica per ID)</strong> — aggiunge solo elementi mancanti,
+                  ripetibile senza duplicati (E03).
+                </span>
+              </label>
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="restore-mode"
+                  checked={restoreMode === 'replace'}
+                  onChange={() => setRestoreMode('replace')}
+                />
+                <span>
+                  <strong>Sostituisci dati applicativi</strong> — sostituisce i tuoi dati con questo
+                  backup e lascia spente le condivisioni sociali.
+                </span>
+              </label>
+            </div>
+
+            <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={restoreBusy}
+                onClick={() => setRestorePreview(null)}
+              >
+                Annulla
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={restoreBusy}
+                onClick={() => void handleConfirmRestore()}
+              >
+                <CheckCircle2 size={15} />
+                <span>{restoreBusy ? 'Ripristino...' : 'Conferma ripristino'}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Archiviazione, isolamento utenti e logout */}
+      {/* Archiviazione, isolamento utenti, logout e cancellazione (E04, P07) */}
       <section className="card stack-sm">
         <div className="row-between">
           <div className="row" style={{ gap: 8 }}>
             <Shield size={18} color="var(--forest)" />
-            <h2 className="card-title">Sessione e isolamento dati</h2>
+            <h2 className="card-title">Sessione, isolamento e cancellazione</h2>
           </div>
           <span className={`badge ${repositoryMode === 'supabase' ? 'badge-forest' : 'badge-amber'}`}>
-            {repositoryMode === 'supabase' ? 'Supabase cloud + RLS' : 'Sandbox locale dispositivo'}
+            {user?.mode === 'guest_local'
+              ? 'Ospite locale'
+              : repositoryMode === 'supabase'
+                ? 'Supabase cloud + RLS'
+                : 'Sandbox locale dispositivo'}
           </span>
         </div>
 
@@ -631,7 +1129,7 @@ export function ProfilePage() {
               <strong>Prova isolamento multi-utente (P07)</strong>
             </div>
             <p className="muted">
-              Cambia account locale per verificare che Utente B non veda piano, allenamenti, misure, foto o attività di Utente A.
+              Cambia account locale per verificare isolamento e unione ospite.
             </p>
             <div className="row-wrap">
               {LOCAL_SANDBOX_ACCOUNTS.map((acc) => (
@@ -649,7 +1147,7 @@ export function ProfilePage() {
           </div>
         )}
 
-        <div className="row-wrap" style={{ marginTop: 4 }}>
+        <div className="row-wrap" style={{ marginTop: 4, gap: 8 }}>
           <button
             type="button"
             className="btn btn-sm"
@@ -668,25 +1166,111 @@ export function ProfilePage() {
             <LogOut size={15} /> Esci dalla sessione
           </button>
 
-          {repositoryMode === 'local_sandbox' && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              onClick={() => {
-                if (
-                  window.confirm(
-                    'Vuoi uscire e cancellare i dati locali (incluse foto private) di questo account di prova da IndexedDB?',
-                  )
-                ) {
-                  void logout({ wipeLocalCache: true });
-                }
-              }}
-            >
-              <Trash2 size={15} /> Esci e svuota dati locali di questo account
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ color: 'var(--danger)', borderColor: 'var(--danger-border)' }}
+            onClick={() => {
+              setDeleteDialogMode('app_data');
+              setDeletePhrase('');
+              setDeletePassword('');
+              setDeleteError(null);
+            }}
+          >
+            <Trash2 size={15} /> Elimina tutti i miei dati (mantieni account)
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() => {
+              setDeleteDialogMode('full_account');
+              setDeletePhrase('');
+              setDeletePassword('');
+              setDeleteError(null);
+            }}
+          >
+            <Trash2 size={15} /> Elimina intero account e dati
+          </button>
         </div>
       </section>
+
+      {/* Modale conferma cancellazione dati o account (E04) */}
+      <BottomSheet
+        open={deleteDialogMode !== null}
+        onClose={() => setDeleteDialogMode(null)}
+        title={
+          deleteDialogMode === 'app_data'
+            ? 'Elimina dati applicativi (mantieni account)'
+            : 'Elimina definitivamente account e dati'
+        }
+      >
+        <form onSubmit={handleExecuteDeletion} className="stack-md">
+          <div className="callout callout-danger stack-xs">
+            <strong>
+              {deleteDialogMode === 'app_data'
+                ? 'Questa azione svuota tutti i tuoi dati applicativi ma mantiene il tuo accesso.'
+                : 'Questa azione elimina definitivamente account, righe, file privati, condivisioni, token invito, sottoscrizioni push e cache locale.'}
+            </strong>
+            <span style={{ fontSize: '0.82rem' }}>
+              Consiglio: scarica prima un Backup JSON o Excel se vuoi conservare una copia.
+            </span>
+          </div>
+
+          {deleteDialogMode === 'full_account' && repositoryMode === 'supabase' && (
+            <div className="field">
+              <label htmlFor="del-pwd">Password di riautenticazione (se accedi con email/password)</label>
+              <input
+                id="del-pwd"
+                type="password"
+                className="input"
+                placeholder="Lascia vuoto solo se hai effettuato accesso Google negli ultimi 10 minuti"
+                value={deletePassword}
+                onChange={(e) => setDeletePassword(e.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="field">
+            <label htmlFor="del-phrase">
+              Digita esattamente{' '}
+              <code>{deleteDialogMode === 'app_data' ? 'ELIMINA DATI' : 'ELIMINA ACCOUNT'}</code> per confermare
+            </label>
+            <input
+              id="del-phrase"
+              className="input"
+              value={deletePhrase}
+              onChange={(e) => setDeletePhrase(e.target.value)}
+              placeholder={deleteDialogMode === 'app_data' ? 'ELIMINA DATI' : 'ELIMINA ACCOUNT'}
+              required
+            />
+          </div>
+
+          {deleteError && <div className="callout callout-danger">{deleteError}</div>}
+
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={deleteBusy}
+              onClick={() => setDeleteDialogMode(null)}
+            >
+              Annulla
+            </button>
+            <button type="submit" className="btn btn-danger btn-sm" disabled={deleteBusy}>
+              {deleteBusy ? 'Eliminazione...' : 'Conferma eliminazione'}
+            </button>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Modale conflitti sincronizzazione */}
+      <SyncConflictSheet
+        open={conflictSheetOpen}
+        conflicts={syncConflicts}
+        onResolve={resolveConflict}
+        onClose={() => setConflictSheetOpen(false)}
+      />
     </div>
   );
 }

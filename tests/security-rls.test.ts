@@ -31,7 +31,7 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
   it('Tutte le tabelle esposte in public.* hanno ENABLE e FORCE ROW LEVEL SECURITY + REVOKE da anon', () => {
     const tableMatches = Array.from(sql.matchAll(/create table if not exists public\.([a-z0-9_]+)/gi));
     const tables = tableMatches.map((m) => m[1]);
-    expect(tables.length).toBeGreaterThanOrEqual(40);
+    expect(tables.length).toBeGreaterThanOrEqual(42);
 
     for (const tbl of tables) {
       expect(sql).toMatch(new RegExp(`alter table public\\.${tbl} enable row level security;`, 'i'));
@@ -62,6 +62,8 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(sql).toMatch(/foreign key \(user_id, session_id\)[\s\S]*?references public\.workout_sessions\(user_id, id\)/i);
     expect(sql).toMatch(/foreign key \(user_id, measurement_id\)[\s\S]*?references public\.body_measurements\(user_id, id\)/i);
     expect(sql).toMatch(/foreign key \(user_id, parent_activity_id\)[\s\S]*?references public\.day_activities\(user_id, id\)/i);
+    // M5 composite FK
+    expect(sql).toMatch(/foreign key \(user_id, subscription_id\)[\s\S]*?references public\.push_subscriptions\(user_id, id\)/i);
   });
 
   it('I bucket Storage sono privati (public = false) e vincolati alla cartella {user_id}/ (P03)', () => {
@@ -70,12 +72,13 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(sql).toMatch(/\(storage\.foldername\(name\)\)\[1\]\s*=\s*\(select auth\.uid\(\)\)::text/i);
   });
 
-  it('Tutte le RPC applicative usano SECURITY INVOKER e search_path fissato (P08)', () => {
+  it('Tutte le RPC applicative usano SECURITY INVOKER e search_path fissato; Edge Functions M4–M5 autenticate (P04, P05, P08)', () => {
     for (const file of [
       '202611270003_m1_rpc_transactions.sql',
       '202611270005_m2_rls_and_rpc.sql',
       '202611270007_m3_rls_and_rpc.sql',
       '202611270009_m4_social_rls_and_rpc.sql',
+      '202611270011_m5_rls_and_rpc.sql',
     ]) {
       const rpcFile = readFileSync(join(MIGRATIONS_DIR, file), 'utf-8');
       expect(rpcFile.toLowerCase()).not.toContain('security definer');
@@ -83,16 +86,44 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       expect(rpcFile.toLowerCase()).toContain('set search_path = public');
     }
 
-    // Verifica sicurezza Edge Function AI opzionale (P04, P05, F08)
+    // Edge Function AI opzionale M4 (P04, P05, F08)
     const aiFn = readFileSync(
       resolve(ROOT, 'supabase/functions/ritmo-ai-extract/index.ts'),
       'utf-8',
     );
     expect(aiFn).toContain("Deno.env.get('AI_ENABLED') === 'true'");
     expect(aiFn).toContain("Deno.env.get('GEMINI_API_KEY')");
-    expect(aiFn).toContain('.eq(\'user_id\', userId)');
+    expect(aiFn).toContain(".eq('user_id', userId)");
     expect(aiFn).toContain('ai_extraction_cache');
     expect(aiFn).not.toMatch(/AIza[0-9A-Za-z\-_]{20,}/);
+
+    // Edge Function Web Push M5 (P05, N04)
+    const pushFn = readFileSync(
+      resolve(ROOT, 'supabase/functions/ritmo-push-dispatch/index.ts'),
+      'utf-8',
+    );
+    expect(pushFn).toContain("Deno.env.get('VAPID_PRIVATE_KEY')");
+    expect(pushFn).toContain("Deno.env.get('RITMO_CRON_SECRET')");
+    expect(pushFn).toContain('constantTimeEquals');
+    expect(pushFn).toContain('notification_deliveries');
+
+    // Edge Function Cancellazione Account M5 (P05, E04)
+    const delFn = readFileSync(
+      resolve(ROOT, 'supabase/functions/ritmo-delete-account/index.ts'),
+      'utf-8',
+    );
+    expect(delFn).toContain("Deno.env.get('RITMO_SUPABASE_SECRET_KEY')");
+    expect(delFn).toContain('ELIMINA ACCOUNT');
+    expect(delFn).toContain('reauth_required');
+    expect(delFn).toContain('auth.admin.deleteUser(user.id)');
+
+    // Service Worker M5: mai cache HTTP per API/Storage privati e aggiornamento controllato (O06, P07)
+    const sw = readFileSync(resolve(ROOT, 'public/sw.js'), 'utf-8');
+    expect(sw).toContain("'/rest/'");
+    expect(sw).toContain("'/auth/'");
+    expect(sw).toContain("'/storage/'");
+    expect(sw).toContain("'/functions/'");
+    expect(sw).toContain('SKIP_WAITING');
   });
 
   it('Nessun trigger o policy SQL ha nomi vuoti o sintassi troncata', () => {
@@ -112,7 +143,11 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       resolve(ROOT, 'supabase/apply_m4_in_sql_editor.sql'),
       'utf-8',
     );
-    for (const chunk of [sql, combinedM1, combinedM2, combinedM3, combinedM4]) {
+    const combinedM5 = readFileSync(
+      resolve(ROOT, 'supabase/apply_m5_in_sql_editor.sql'),
+      'utf-8',
+    );
+    for (const chunk of [sql, combinedM1, combinedM2, combinedM3, combinedM4, combinedM5]) {
       expect(chunk).not.toMatch(/drop trigger if exists\s+on\b/i);
       expect(chunk).not.toMatch(/create trigger\s*\r?\n/i);
     }
@@ -124,6 +159,8 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(combinedM3).toContain('drop trigger if exists trg_day_activities_touch on public.day_activities;');
     expect(combinedM4).toContain('drop trigger if exists trg_social_profiles_touch on public.social_profiles;');
     expect(combinedM4).toContain('drop trigger if exists trg_shared_items_touch on public.shared_items;');
+    expect(combinedM5).toContain('drop trigger if exists trg_push_subscriptions_touch on public.push_subscriptions;');
+    expect(combinedM5).toContain('execute function public.ritmo_touch_updated_at();');
   });
 
   it('P06: nessuna secret key nel frontend o in .env.example e nessun riferimento a fixtures/private in src/ o public/', () => {
