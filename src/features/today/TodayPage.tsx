@@ -656,15 +656,22 @@ export function TodayPage() {
               <div className="empty-state" style={{ padding: '16px 8px' }}>
                 <p className="subtitle">
                   Nessun pasto pianificato per il {formatItalianDayMonth(selectedDate)}.
-                  Puoi importare il tuo piano Excel oppure registrare liberamente nel diario.
+                </p>
+                <p className="muted" style={{ maxWidth: 420 }}>
+                  Non hai ancora un piano alimentare da caricare? Puoi compilarne uno temporaneo in{' '}
+                  <strong>Alimentazione</strong> con i tuoi pasti abituali prima di stilarne uno nuovo
+                  con un professionista, oppure registrare liberamente nel diario.
                 </p>
                 <div className="row-wrap" style={{ justifyContent: 'center' }}>
                   <Link to="/documenti" className="btn btn-primary btn-sm">
                     <FileSpreadsheet size={16} /> Importa Excel
                   </Link>
+                  <Link to="/alimentazione" className="btn btn-soft btn-sm">
+                    Compila piano temporaneo
+                  </Link>
                   <button
                     type="button"
-                    className="btn btn-soft btn-sm"
+                    className="btn btn-sm"
                     onClick={() => setSheetMode({ kind: 'free_log', dateIso: selectedDate })}
                   >
                     <Plus size={16} /> Registra pasto libero

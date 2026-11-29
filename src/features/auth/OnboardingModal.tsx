@@ -25,7 +25,7 @@ export function OnboardingModal() {
   const [timezone, setTimezone] = useState(dataset?.profile.timezone || DEFAULT_TIMEZONE);
   const [saving, setSaving] = useState(false);
 
-  async function complete(goToImport: boolean) {
+  async function complete(destination: 'today' | 'import' | 'temporary_plan') {
     setSaving(true);
     try {
       await updateProfile({
@@ -34,8 +34,10 @@ export function OnboardingModal() {
         onboarding_completed_at: new Date().toISOString(),
       });
       showToast('Configurazione iniziale completata.');
-      if (goToImport) {
+      if (destination === 'import') {
         navigate('/documenti');
+      } else if (destination === 'temporary_plan') {
+        navigate('/alimentazione');
       }
     } finally {
       setSaving(false);
@@ -44,7 +46,7 @@ export function OnboardingModal() {
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    void complete(false);
+    void complete('today');
   }
 
   return (
@@ -57,7 +59,7 @@ export function OnboardingModal() {
           <h2 style={{ fontSize: '1.28rem', marginTop: 4 }}>Benvenuto in Ritmo</h2>
           <p className="subtitle">
             Imposta nome e fuso orario: gli obiettivi nutrizionali possono restare vuoti e non bloccano il diario.
-            Puoi importare subito un piano Excel oppure inserire alimenti e pasti a mano.
+            Puoi importare subito un piano Excel oppure compilarne uno temporaneo prima di stilarne uno nuovo con un professionista.
           </p>
         </div>
 
@@ -91,17 +93,32 @@ export function OnboardingModal() {
             </select>
           </div>
 
-          <div className="stack-sm" style={{ marginTop: 6 }}>
+          <div className="callout" style={{ fontSize: '0.82rem' }}>
+            <strong>Non hai ancora un piano alimentare da caricare?</strong> Ti consigliamo di
+            compilarne uno temporaneo in <strong>Alimentazione</strong> con i tuoi pasti abituali
+            per iniziare a organizzare la settimana, prima di stilarne uno nuovo con un
+            professionista (nutrizionista o dietista).
+          </div>
+
+          <div className="stack-sm" style={{ marginTop: 4 }}>
             <button
               type="button"
               className="btn btn-primary btn-block"
               disabled={saving}
-              onClick={() => void complete(true)}
+              onClick={() => void complete('import')}
             >
               <FileSpreadsheet size={18} />
               <span>Continua e importa un piano Excel</span>
             </button>
-            <button type="submit" className="btn btn-soft btn-block" disabled={saving}>
+            <button
+              type="button"
+              className="btn btn-soft btn-block"
+              disabled={saving}
+              onClick={() => void complete('temporary_plan')}
+            >
+              Compila un piano temporaneo in Alimentazione
+            </button>
+            <button type="submit" className="btn btn-block" disabled={saving}>
               Inizia da Oggi senza importare
             </button>
           </div>

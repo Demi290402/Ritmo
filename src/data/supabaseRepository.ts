@@ -878,6 +878,7 @@ export class SupabaseRepository implements RitmoRepository {
       scheduled_time: string | null;
       recipe_id: string | null;
       servings: number;
+      custom_title?: string | null;
       notes?: string | null;
     },
   ): Promise<PlannedMeal> {
@@ -897,9 +898,10 @@ export class SupabaseRepository implements RitmoRepository {
           .from('meal_plans')
           .insert({
             user_id: userId,
-            name: 'Piano personale',
+            name: 'Piano temporaneo personale',
             start_date: input.plan_date,
             is_active: true,
+            notes: 'Piano compilato manualmente in attesa di un piano redatto da un professionista.',
           })
           .select('id')
           .single();
@@ -921,6 +923,7 @@ export class SupabaseRepository implements RitmoRepository {
         scheduled_time: input.scheduled_time,
         recipe_id: input.recipe_id,
         servings: input.servings,
+        custom_title: input.custom_title?.trim() || null,
         notes: input.notes ?? null,
       })
       .select('*')

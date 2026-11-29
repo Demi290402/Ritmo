@@ -559,6 +559,7 @@ export interface RitmoRepository {
       scheduled_time: string | null;
       recipe_id: string | null;
       servings: number;
+      custom_title?: string | null;
       notes?: string | null;
     },
   ): Promise<PlannedMeal>;

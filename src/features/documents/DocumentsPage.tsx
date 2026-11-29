@@ -418,6 +418,19 @@ export function DocumentsPage() {
             <Upload size={17} />
             <span>{parsing ? 'Lettura in corso...' : 'Scegli file (XLSX, PDF, DOCX, CSV, foto...)'}</span>
           </label>
+          <button
+            type="button"
+            className="btn btn-soft"
+            onClick={() => navigate('/alimentazione')}
+          >
+            Non hai un piano? Compilane uno temporaneo
+          </button>
+        </div>
+
+        <div className="callout" style={{ fontSize: '0.82rem' }}>
+          <strong>Non hai ancora un piano alimentare da caricare?</strong> Puoi compilarne uno
+          temporaneo nella sezione <strong>Alimentazione</strong> partendo dai tuoi pasti abituali,
+          prima di stilarne uno nuovo con un professionista (nutrizionista o dietista).
         </div>
 
         {parseError && <div className="callout callout-danger">{parseError}</div>}

@@ -889,6 +889,7 @@ export class LocalSandboxRepository implements RitmoRepository {
       scheduled_time: string | null;
       recipe_id: string | null;
       servings: number;
+      custom_title?: string | null;
       notes?: string | null;
     },
   ): Promise<PlannedMeal> {
@@ -903,11 +904,11 @@ export class LocalSandboxRepository implements RitmoRepository {
         {
           id: planId,
           user_id: userId,
-          name: 'Piano personale',
+          name: 'Piano temporaneo personale',
           start_date: input.plan_date,
           is_active: true,
           source_document_id: null,
-          notes: null,
+          notes: 'Piano compilato manualmente in attesa di un piano redatto da un professionista.',
           revision: 1,
           created_at: now,
           updated_at: now,
@@ -929,7 +930,7 @@ export class LocalSandboxRepository implements RitmoRepository {
       scheduled_time: input.scheduled_time,
       recipe_id: input.recipe_id,
       servings: input.servings,
-      custom_title: null,
+      custom_title: input.custom_title?.trim() || null,
       custom_ingredients_json: null,
       notes: input.notes ?? null,
       revision: 1,

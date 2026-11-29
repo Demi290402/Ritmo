@@ -90,6 +90,7 @@ export function NutritionPage() {
   const [addingSlotDate, setAddingSlotDate] = useState<string | null>(null);
   const [newSlotType, setNewSlotType] = useState<MealSlot>('pranzo');
   const [newSlotRecipeId, setNewSlotRecipeId] = useState<string>('');
+  const [newSlotCustomTitle, setNewSlotCustomTitle] = useState<string>('');
   const [logSheetMode, setLogSheetMode] = useState<MealLogSheetMode | null>(null);
 
   const weekDates = useMemo(() => getWeekDates(weekMonday), [weekMonday]);
@@ -367,10 +368,26 @@ export function NutritionPage() {
             {selectedDayMeals.length === 0 ? (
               <div className="empty-state">
                 <p className="subtitle">
-                  Nessun pasto previsto per questa data. Puoi importare il tuo Excel oppure aggiungere slot manuali.
+                  Nessun pasto previsto per questa data.
+                </p>
+                <p className="muted" style={{ maxWidth: 460 }}>
+                  Se non hai ancora un piano alimentare da caricare, ti consigliamo di compilarne uno
+                  temporaneo qui con i tuoi pasti abituali (aggiungendo alimenti, ricette o singoli
+                  slot) prima di stilarne uno nuovo insieme a un professionista.
                 </p>
                 <div className="row-wrap" style={{ justifyContent: 'center' }}>
-                  <Link to="/documenti" className="btn btn-primary btn-sm">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setAddingSlotDate(selectedDayIso);
+                      setNewSlotType('pranzo');
+                      setNewSlotRecipeId(dataset?.recipes[0]?.id ?? '');
+                    }}
+                  >
+                    <Plus size={16} /> Compila piano temporaneo
+                  </button>
+                  <Link to="/documenti" className="btn btn-soft btn-sm">
                     <FileSpreadsheet size={16} /> Importa piano Excel
                   </Link>
                   <button
@@ -887,7 +904,10 @@ export function NutritionPage() {
       {/* Sheet Aggiungi Slot */}
       <BottomSheet
         open={Boolean(addingSlotDate)}
-        onClose={() => setAddingSlotDate(null)}
+        onClose={() => {
+          setAddingSlotDate(null);
+          setNewSlotCustomTitle('');
+        }}
         title="Aggiungi slot al piano"
         subtitle={addingSlotDate ? formatItalianLongDate(addingSlotDate) : undefined}
       >
@@ -905,16 +925,19 @@ export function NutritionPage() {
               slot_order: SLOT_ORDER[newSlotType] ?? 5,
               scheduled_time: SLOT_DEFAULT_TIMES[newSlotType] ?? '13:00',
               recipe_id: newSlotRecipeId || null,
+              custom_title: !newSlotRecipeId ? newSlotCustomTitle.trim() || null : null,
               servings: 1,
             }).then(() => {
               showToast('Slot aggiunto al piano.');
               setAddingSlotDate(null);
+              setNewSlotCustomTitle('');
             });
           }}
         >
           <div className="field">
-            <label>Fascia pasto</label>
+            <label htmlFor="add-slot-type">Fascia pasto</label>
             <select
+              id="add-slot-type"
               className="select"
               value={newSlotType}
               onChange={(e) => setNewSlotType(e.target.value as MealSlot)}
@@ -927,13 +950,14 @@ export function NutritionPage() {
             </select>
           </div>
           <div className="field">
-            <label>Ricetta</label>
+            <label htmlFor="add-slot-recipe">Ricetta</label>
             <select
+              id="add-slot-recipe"
               className="select"
               value={newSlotRecipeId}
               onChange={(e) => setNewSlotRecipeId(e.target.value)}
             >
-              <option value="">— Slot libero —</option>
+              <option value="">— Pasto libero / temporaneo —</option>
               {(dataset?.recipes ?? []).map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.external_source_id ? `${r.external_source_id} — ` : ''}
@@ -942,13 +966,50 @@ export function NutritionPage() {
               ))}
             </select>
           </div>
-          <div className="row" style={{ justifyContent: 'flex-end' }}>
-            <button type="button" className="btn btn-ghost" onClick={() => setAddingSlotDate(null)}>
-              Annulla
+          {!newSlotRecipeId && (
+            <div className="field">
+              <label htmlFor="add-slot-custom-title">Descrizione pasto temporaneo</label>
+              <input
+                id="add-slot-custom-title"
+                className="input"
+                placeholder="Es. Yogurt greco, avena e frutta di stagione"
+                value={newSlotCustomTitle}
+                onChange={(e) => setNewSlotCustomTitle(e.target.value)}
+              />
+              <span className="muted" style={{ fontSize: '0.76rem' }}>
+                Utile per compilare subito un piano temporaneo prima di stilarne uno con un
+                professionista; potrai poi sostituirlo con una ricetta completa.
+              </span>
+            </div>
+          )}
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-soft btn-sm"
+              onClick={() => {
+                setAddingSlotDate(null);
+                setNewSlotCustomTitle('');
+                setEditingRecipe(null);
+                setRecipeEditorOpen(true);
+              }}
+            >
+              <Plus size={14} /> Crea nuova ricetta
             </button>
-            <button type="submit" className="btn btn-primary">
-              Aggiungi
-            </button>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setAddingSlotDate(null);
+                  setNewSlotCustomTitle('');
+                }}
+              >
+                Annulla
+              </button>
+              <button type="submit" className="btn btn-primary">
+                Aggiungi
+              </button>
+            </div>
           </div>
         </form>
       </BottomSheet>
