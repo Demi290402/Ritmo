@@ -49,9 +49,9 @@ Apri `http://127.0.0.1:5173`.
      - Inserisci Client ID e Client Secret direttamente in *Supabase → Authentication → Providers → Google*.
 
 4. **Edge Functions backend opzionali** (vedi `.env.server.example`; nessun segreto nel frontend):
-   - **AI scontrini/documenti (`ritmo-ai-extract`)** — spenta di default (`AI_ENABLED=false`):
+   - **AI multimodale (piani alimentari di qualsiasi struttura, schede allenamento da foto/disegni/screenshot, link Hevy e scontrini) (`ritmo-ai-extract`)** — AI Gemini spenta di default (`AI_ENABLED=false`); il solo deploy abilita già l'importazione deterministica sicura dei link pubblici Hevy (`https://hevy.com/routine/...`), mentre i secrets attivano Gemini Vision/AI:
      ```bash
-     supabase secrets set AI_ENABLED=true GEMINI_API_KEY="..." GEMINI_MODEL="gemini-2.5-flash" AI_DAILY_USER_LIMIT=20
+     supabase secrets set AI_ENABLED=true GEMINI_API_KEY="..." GEMINI_MODEL="gemini-2.5-flash" AI_DAILY_USER_LIMIT=30
      supabase functions deploy ritmo-ai-extract
      ```
    - **Web Push reale ad app chiusa (`ritmo-push-dispatch`)** — richiede coppia chiavi VAPID (es. `npx web-push generate-vapid-keys`):
@@ -78,7 +78,7 @@ Apri `http://127.0.0.1:5173`.
 ## 3. Comandi di verifica, build e backup
 
 ```bash
-npm test            # 41 test automatici (M1–M5: dominio, import Excel/PDF, offline/conflitti, export/backup, sociale, RLS statico)
+npm test            # 50 test automatici (M1–M5 + AI adattivo, alternative pasti, import Hevy/schede e sicurezza RLS/SSRF)
 npm run typecheck   # Controllo TypeScript strict
 npm run build       # Build statica di produzione in dist/
 npm run preview     # Anteprima locale della build statica

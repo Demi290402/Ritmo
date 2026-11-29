@@ -70,7 +70,11 @@ import {
   createEmptyUserDataset,
   DEFAULT_REMINDER_PREFERENCES,
   type AddExtraWorkoutSetInput,
+  type AiMealPlanExtractionInput,
+  type AiMealPlanExtractionResult,
   type AiReceiptExtractionResult,
+  type AiWorkoutExtractionInput,
+  type AiWorkoutExtractionResult,
   type ArchiveDocumentInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
@@ -786,6 +790,7 @@ export class SupabaseRepository implements RitmoRepository {
         scheduled_time: s.scheduled_time,
         recipe_external_id: s.recipe_external_id,
         servings: s.servings,
+        notes: s.notes ?? null,
       })),
     };
 
@@ -2075,6 +2080,111 @@ export class SupabaseRepository implements RitmoRepository {
       return {
         ai_enabled: false,
         error: 'Endpoint AI non raggiungibile: verifica manualmente le righe dello scontrino.',
+      };
+    }
+  }
+
+  async requestAiMealPlanExtraction(
+    _userId: string,
+    input: AiMealPlanExtractionInput,
+  ): Promise<AiMealPlanExtractionResult> {
+    try {
+      const { data, error } = await this.client.functions.invoke('ritmo-ai-extract', {
+        body: {
+          extraction_kind: 'meal_plan',
+          document_id: input.documentId,
+          raw_text_payload: input.rawTextPayload,
+          file_name: input.fileName,
+          file_sha256: input.fileSha256,
+        },
+      });
+      if (error) {
+        let serverMsg =
+          'Analisi AI piano non attiva sul server: configura AI_ENABLED=true e GEMINI_API_KEY su Supabase (Edge Function ritmo-ai-extract). Puoi comunque usare l’anteprima adattiva locale.';
+        try {
+          const ctx = (error as { context?: { json?: () => Promise<Record<string, unknown>> } }).context;
+          const errBody = ctx?.json ? await ctx.json() : null;
+          if (errBody && typeof errBody.error === 'string') {
+            serverMsg = errBody.error;
+          }
+        } catch {
+          // ignore body parse failure
+        }
+        return { ai_enabled: false, error: serverMsg };
+      }
+      const res = (data ?? {}) as Record<string, unknown>;
+      if (res.ai_enabled === false || res.error) {
+        return {
+          ai_enabled: false,
+          error: typeof res.error === 'string' ? res.error : 'Analisi AI del piano non disponibile.',
+        };
+      }
+      return {
+        ai_enabled: true,
+        cached: Boolean(res.cached),
+        model_used: typeof res.model_used === 'string' ? res.model_used : null,
+        extraction: (res.extraction ?? undefined) as Record<string, unknown> | undefined,
+      };
+    } catch {
+      return {
+        ai_enabled: false,
+        error: 'Endpoint AI non raggiungibile: usa l’anteprima adattiva locale.',
+      };
+    }
+  }
+
+  async requestAiWorkoutExtraction(
+    _userId: string,
+    input: AiWorkoutExtractionInput,
+  ): Promise<AiWorkoutExtractionResult> {
+    try {
+      const { data, error } = await this.client.functions.invoke('ritmo-ai-extract', {
+        body: {
+          extraction_kind: 'workout_routine',
+          document_ids: input.documentIds,
+          source_url: input.sourceUrl,
+          raw_text_payload: input.rawTextPayload,
+          file_name: input.sourceLabel,
+        },
+      });
+      if (error) {
+        let serverMsg =
+          'Analisi schede AI/link non attiva su questo server: distribuisci la Edge Function ritmo-ai-extract su Supabase (e imposta AI_ENABLED=true + GEMINI_API_KEY per foto e disegni).';
+        try {
+          const ctx = (error as { context?: { json?: () => Promise<Record<string, unknown>> } }).context;
+          const errBody = ctx?.json ? await ctx.json() : null;
+          if (errBody && typeof errBody.error === 'string') {
+            serverMsg = errBody.error;
+          }
+        } catch {
+          // ignore
+        }
+        return { ai_enabled: false, error: serverMsg };
+      }
+      const res = (data ?? {}) as Record<string, unknown>;
+      const poweredBy =
+        res.powered_by === 'deterministic_hevy' || res.powered_by === 'deterministic_url_text'
+          ? res.powered_by
+          : 'gemini_ai';
+      if (res.extraction) {
+        return {
+          ai_enabled: Boolean(res.ai_enabled),
+          powered_by: poweredBy,
+          cached: Boolean(res.cached),
+          model_used: typeof res.model_used === 'string' ? res.model_used : null,
+          extraction: res.extraction as Record<string, unknown>,
+        };
+      }
+      return {
+        ai_enabled: Boolean(res.ai_enabled),
+        powered_by: poweredBy,
+        extracted_text: typeof res.extracted_text === 'string' ? res.extracted_text : undefined,
+        error: typeof res.error === 'string' ? res.error : 'Nessuna scheda estratta dal server.',
+      };
+    } catch {
+      return {
+        ai_enabled: false,
+        error: 'Endpoint AI non raggiungibile: puoi comunque incollare il testo o compilare l’anteprima.',
       };
     }
   }

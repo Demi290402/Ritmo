@@ -37,6 +37,7 @@ import {
 import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import type { Food, MealSlot, PlannedMeal, Recipe } from '../../domain/types';
 import { BottomSheet } from '../../components/BottomSheet';
+import { MealAlternativesChips } from '../../components/MealAlternativesChips';
 import { PrivateMediaImage } from '../../components/PrivateMediaImage';
 import { MealLogSheet, type MealLogSheetMode } from '../today/MealLogSheet';
 import { ShoppingTab } from '../shopping/ShoppingTab';
@@ -439,7 +440,7 @@ export function NutritionPage() {
                             )}
                           </div>
                           <strong style={{ fontSize: '1rem' }}>
-                            {rec?.name ?? pm.custom_title ?? 'Slot libero'}
+                            {pm.custom_title?.trim() || rec?.name || 'Slot libero'}
                           </strong>
                         </div>
                         <button
@@ -477,6 +478,17 @@ export function NutritionPage() {
                             .join(' + ')}
                         </p>
                       )}
+
+                      <MealAlternativesChips
+                        plannedMeal={pm}
+                        baseTitle={rec?.name ?? pm.custom_title ?? 'Pasto'}
+                        compact
+                        onChangeSelection={(patch, chosenLabel) => {
+                          void updatePlannedMeal(pm.id, patch).then(() =>
+                            showToast(`Opzione selezionata: ${chosenLabel}`),
+                          );
+                        }}
+                      />
 
                       <div className="row-wrap" style={{ marginTop: 4 }}>
                         <button

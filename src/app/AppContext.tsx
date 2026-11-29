@@ -49,7 +49,11 @@ import { LocalSandboxRepository } from '../data/localSandboxRepository';
 import { SupabaseRepository } from '../data/supabaseRepository';
 import type {
   AddExtraWorkoutSetInput,
+  AiMealPlanExtractionInput,
+  AiMealPlanExtractionResult,
   AiReceiptExtractionResult,
+  AiWorkoutExtractionInput,
+  AiWorkoutExtractionResult,
   ArchiveDocumentInput,
   ConfirmExcelImportOptions,
   ConfirmExcelImportResult,
@@ -290,6 +294,8 @@ interface AppContextValue {
   removeMealLogPhoto: (mealLogId: string) => Promise<void>;
   getPrivateMediaUrl: (storagePath: string) => Promise<string | null>;
   requestAiReceiptExtraction: (documentId: string) => Promise<AiReceiptExtractionResult>;
+  requestAiMealPlanExtraction: (input: AiMealPlanExtractionInput) => Promise<AiMealPlanExtractionResult>;
+  requestAiWorkoutExtraction: (input: AiWorkoutExtractionInput) => Promise<AiWorkoutExtractionResult>;
   upsertSocialProfile: (input: { username: string; display_name: string }) => Promise<SocialProfile>;
   rotateFriendCode: () => Promise<SocialProfile>;
   updateSharingPreferences: (
@@ -1632,6 +1638,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [requireUser, activeRepo],
   );
 
+  const requestAiMealPlanExtraction = useCallback(
+    async (input: AiMealPlanExtractionInput) => {
+      const u = requireUser();
+      return activeRepo.requestAiMealPlanExtraction(u.id, input);
+    },
+    [requireUser, activeRepo],
+  );
+
+  const requestAiWorkoutExtraction = useCallback(
+    async (input: AiWorkoutExtractionInput) => {
+      const u = requireUser();
+      return activeRepo.requestAiWorkoutExtraction(u.id, input);
+    },
+    [requireUser, activeRepo],
+  );
+
   const upsertSocialProfile = useCallback(
     async (input: { username: string; display_name: string }) => {
       const u = requireUser();
@@ -2009,6 +2031,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     removeMealLogPhoto,
     getPrivateMediaUrl,
     requestAiReceiptExtraction,
+    requestAiMealPlanExtraction,
+    requestAiWorkoutExtraction,
     upsertSocialProfile,
     rotateFriendCode,
     updateSharingPreferences,

@@ -40,6 +40,7 @@ import { formatEuro, formatGrams, formatKcal, formatNumber } from '../../domain/
 import { generateUuid } from '../../offline/idbStore';
 import type { PlannedMeal } from '../../domain/types';
 import { PrivateMediaImage } from '../../components/PrivateMediaImage';
+import { MealAlternativesChips } from '../../components/MealAlternativesChips';
 import { MealLogSheet, type MealLogSheetMode } from './MealLogSheet';
 import { WaterCard } from './WaterCard';
 
@@ -52,6 +53,7 @@ export function TodayPage() {
     activeTarget,
     todayIso,
     timezone,
+    updatePlannedMeal,
     logMeal,
     deleteMealLog,
     upsertDayActivity,
@@ -321,7 +323,7 @@ export function TodayPage() {
           is_extra_portion: false,
           recipe_id: rec.id,
           servings: pm.servings,
-          title_snapshot: rec.name,
+          title_snapshot: pm.custom_title?.trim() || rec.name,
           kcal_snapshot: totals.kcal,
           protein_g_snapshot: totals.protein_g,
           carbohydrate_g_snapshot: totals.carbohydrate_g,
@@ -333,10 +335,11 @@ export function TodayPage() {
         },
         mutationId,
       );
+      const loggedTitle = pm.custom_title?.trim() || rec.name;
       showToast(
         deduplicated
           ? 'Pasto già registrato: nessun duplicato creato.'
-          : `${rec.name} registrato come pianificato.`,
+          : `${loggedTitle} registrato come pianificato.`,
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Errore nella registrazione pasto.', 'error');
@@ -571,7 +574,9 @@ export function TodayPage() {
                     {nextMealRecipe.external_source_id && (
                       <span className="badge">{nextMealRecipe.external_source_id}</span>
                     )}
-                    <h3 style={{ fontSize: '1.14rem', fontWeight: 800 }}>{nextMealRecipe.name}</h3>
+                    <h3 style={{ fontSize: '1.14rem', fontWeight: 800 }}>
+                      {nextPlannedMeal.custom_title?.trim() || nextMealRecipe.name}
+                    </h3>
                   </div>
 
                   <div className="row-wrap" style={{ marginTop: 6 }}>
@@ -581,13 +586,23 @@ export function TodayPage() {
                     <span className="badge tnum">G {formatGrams(nextMealTotals.fat_g)}</span>
                     <span className="badge tnum">Fibre {formatGrams(nextMealTotals.fibre_g)}</span>
                     <span className="badge">{nextMealRecipe.logistics_label}</span>
-                    {nextMealRecipe.is_manual_estimate && (
+                    {nextMealRecipe.is_manual_estimate && nextMealTotals.planned_cost_eur > 0 && (
                       <span className="badge badge-amber">
                         Stima separata {formatEuro(nextMealTotals.planned_cost_eur)}
                       </span>
                     )}
                   </div>
                 </div>
+
+                <MealAlternativesChips
+                  plannedMeal={nextPlannedMeal}
+                  baseTitle={nextMealRecipe.name}
+                  onChangeSelection={(patch, chosenLabel) => {
+                    void updatePlannedMeal(nextPlannedMeal.id, patch).then(() =>
+                      showToast(`Opzione scelta per oggi: ${chosenLabel}`),
+                    );
+                  }}
+                />
 
                 {nextMealIngredients.length > 0 ? (
                   <ul

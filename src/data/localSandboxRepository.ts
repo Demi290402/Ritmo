@@ -79,7 +79,11 @@ import {
   createEmptyUserDataset,
   DEFAULT_REMINDER_PREFERENCES,
   type AddExtraWorkoutSetInput,
+  type AiMealPlanExtractionInput,
+  type AiMealPlanExtractionResult,
   type AiReceiptExtractionResult,
+  type AiWorkoutExtractionInput,
+  type AiWorkoutExtractionResult,
   type ArchiveDocumentInput,
   type ConfirmExcelImportOptions,
   type ConfirmExcelImportResult,
@@ -715,7 +719,7 @@ export class LocalSandboxRepository implements RitmoRepository {
           servings: slot.servings,
           custom_title: null,
           custom_ingredients_json: null,
-          notes: null,
+          notes: slot.notes ?? null,
           revision: 1,
         };
       });
@@ -2424,6 +2428,29 @@ export class LocalSandboxRepository implements RitmoRepository {
       ai_enabled: false,
       error:
         'AI opzionale disattivata in modalità locale. Puoi verificare e registrare manualmente le righe dello scontrino guardando la foto caricata.',
+    };
+  }
+
+  async requestAiMealPlanExtraction(
+    _userId: string,
+    _input: AiMealPlanExtractionInput,
+  ): Promise<AiMealPlanExtractionResult> {
+    return {
+      ai_enabled: false,
+      error:
+        'Analisi AI Gemini attiva solo con account cloud e secrets AI configurati su Supabase. In modalità locale Ritmo usa comunque il parser adattivo con alternative e chiarimenti modificabili.',
+    };
+  }
+
+  async requestAiWorkoutExtraction(
+    _userId: string,
+    input: AiWorkoutExtractionInput,
+  ): Promise<AiWorkoutExtractionResult> {
+    return {
+      ai_enabled: false,
+      error: input.sourceUrl
+        ? 'Il recupero diretto di link esterni (es. Hevy) e l’analisi foto AI richiedono il backend Supabase collegato. Puoi incollare qui sotto il testo della scheda oppure compilare l’anteprima modificabile.'
+        : 'Analisi foto/AI disattivata in modalità locale. Puoi comunque incollare il testo della scheda o aggiungerla dall’anteprima modificabile.',
     };
   }
 

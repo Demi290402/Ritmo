@@ -436,6 +436,39 @@ export interface AiReceiptExtractionResult {
   };
 }
 
+export interface AiMealPlanExtractionInput {
+  documentId?: string;
+  rawTextPayload?: string;
+  fileName: string;
+  fileSha256: string;
+  sizeBytes: number;
+}
+
+export interface AiMealPlanExtractionResult {
+  ai_enabled: boolean;
+  cached?: boolean;
+  model_used?: string | null;
+  error?: string;
+  extraction?: Record<string, unknown>;
+}
+
+export interface AiWorkoutExtractionInput {
+  documentIds?: string[];
+  sourceUrl?: string;
+  rawTextPayload?: string;
+  sourceLabel: string;
+}
+
+export interface AiWorkoutExtractionResult {
+  ai_enabled: boolean;
+  powered_by?: 'gemini_ai' | 'deterministic_hevy' | 'deterministic_url_text';
+  cached?: boolean;
+  model_used?: string | null;
+  extracted_text?: string;
+  error?: string;
+  extraction?: Record<string, unknown>;
+}
+
 export interface PublishSharedItemInput {
   category: SharingCategory;
   title: string;
@@ -752,6 +785,16 @@ export interface RitmoRepository {
     userId: string,
     documentId: string,
   ): Promise<AiReceiptExtractionResult>;
+
+  requestAiMealPlanExtraction(
+    userId: string,
+    input: AiMealPlanExtractionInput,
+  ): Promise<AiMealPlanExtractionResult>;
+
+  requestAiWorkoutExtraction(
+    userId: string,
+    input: AiWorkoutExtractionInput,
+  ): Promise<AiWorkoutExtractionResult>;
 
   // M4: Sociale (profilo minimo, inviti, amicizie, blocchi, 5 switch, feed, applausi, commenti, copia ricetta)
   upsertSocialProfile(

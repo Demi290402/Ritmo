@@ -5,10 +5,12 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  Dumbbell,
   FileSpreadsheet,
   FileText,
   Info,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -16,11 +18,21 @@ import { useApp } from '../../app/AppContext';
 import { getMondayOfWeek } from '../../domain/dates';
 import { formatEuro, formatFileSize, formatGrams, formatKcal, formatNumber } from '../../domain/format';
 import {
+  buildAdaptiveDraftFromExcelPreview,
+  buildAdaptiveDraftFromRawText,
+  convertAdaptivePlanToImportPreview,
+  normalizeAdaptiveMealPlanFromAi,
+  serializeWorkbookForAi,
+  type AdaptiveMealPlanDraft,
+} from '../../domain/mealAlternatives';
+import {
   parseExcelMealPlan,
   parseExcelWithManualMapping,
   type ExcelImportPreview,
   type ManualExcelMappingConfig,
 } from '../../import/excelPlanParser';
+import { readXlsxBuffer } from '../../import/xlsxReader';
+import { AdaptiveMealPlanReview } from './AdaptiveMealPlanReview';
 import { ExcelColumnMapperCard } from './ExcelColumnMapperCard';
 import {
   parseGenericDocument,
@@ -29,6 +41,7 @@ import {
 import { generateUuid } from '../../offline/idbStore';
 import type { DocumentRecord } from '../../domain/types';
 import { ReceiptVerifySheet } from '../shopping/ReceiptVerifySheet';
+import { WorkoutImportSheet } from '../workouts/WorkoutImportSheet';
 
 export function DocumentsPage() {
   const {
@@ -41,6 +54,7 @@ export function DocumentsPage() {
     deleteDocument,
     saveTarget,
     upsertFood,
+    requestAiMealPlanExtraction,
     showToast,
   } = useApp();
   const navigate = useNavigate();
@@ -56,6 +70,11 @@ export function DocumentsPage() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [confirmMutationId, setConfirmMutationId] = useState<string>(() => generateUuid());
 
+  // Anteprima adattiva AI / chiarimenti piano alimentare
+  const [adaptiveDraft, setAdaptiveDraft] = useState<AdaptiveMealPlanDraft | null>(null);
+  const [aiMealLoading, setAiMealLoading] = useState(false);
+  const [aiMealNotice, setAiMealNotice] = useState<string | null>(null);
+
   // Anteprima documenti generici M4 (PDF guida, PDF scansione, DOCX, CSV, TXT, JSON, HEIC, non supportati)
   const [genericPreview, setGenericPreview] = useState<ParsedDocumentPreview | null>(null);
 
@@ -63,6 +82,9 @@ export function DocumentsPage() {
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [receiptDoc, setReceiptDoc] = useState<DocumentRecord | null>(null);
+
+  // Importa scheda allenamento (foto PT, screenshot multipli, link Hevy, file/testo)
+  const [workoutImportOpen, setWorkoutImportOpen] = useState(false);
 
   // Opzioni Excel / PDF Guida prima della conferma
   const [weekStartDate, setWeekStartDate] = useState(() => getMondayOfWeek(todayIso));
@@ -91,6 +113,8 @@ export function DocumentsPage() {
     setParseError(null);
     setExcelPreview(null);
     setGenericPreview(null);
+    setAdaptiveDraft(null);
+    setAiMealNotice(null);
     setSelectedFile(null);
 
     const lowerName = file.name.toLowerCase();
@@ -351,6 +375,176 @@ export function DocumentsPage() {
     }
   }
 
+  async function handleAnalyzeExcelWithAi() {
+    if (!excelPreview || !selectedExcelBuffer || aiMealLoading) return;
+    setAiMealLoading(true);
+    setAiMealNotice(null);
+    try {
+      const wb = await readXlsxBuffer(selectedExcelBuffer);
+      const serialized = serializeWorkbookForAi(wb);
+      const res = await requestAiMealPlanExtraction({
+        rawTextPayload: serialized,
+        fileName: excelPreview.file_name,
+        fileSha256: excelPreview.sha256_hex,
+        sizeBytes: excelPreview.size_bytes,
+      });
+      if (res.ai_enabled && res.extraction) {
+        const draft = normalizeAdaptiveMealPlanFromAi(res.extraction, {
+          file_name: excelPreview.file_name,
+          sha256_hex: excelPreview.sha256_hex,
+          size_bytes: excelPreview.size_bytes,
+          model_used: res.model_used ?? null,
+          cached: res.cached,
+        });
+        setAdaptiveDraft(draft);
+        showToast(
+          `Piano compreso con AI: ${draft.meals.length} pasti rilevati (${draft.clarifications.length} chiarimenti).`,
+        );
+        return;
+      }
+      // Fallback trasparente al parser adattivo locale con alternative e chiarimenti
+      setAiMealNotice(
+        res.error ??
+          'AI backend non attiva: aperto l’editor adattivo locale con rilevazione opzioni e chiarimenti.',
+      );
+      setAdaptiveDraft(buildAdaptiveDraftFromExcelPreview(excelPreview));
+    } catch (err) {
+      setAiMealNotice(
+        err instanceof Error ? err.message : 'Analisi AI non riuscita: uso l’editor adattivo locale.',
+      );
+      setAdaptiveDraft(buildAdaptiveDraftFromExcelPreview(excelPreview));
+    } finally {
+      setAiMealLoading(false);
+    }
+  }
+
+  function handleOpenLocalAdaptiveReview() {
+    if (!excelPreview) return;
+    setAiMealNotice(null);
+    setAdaptiveDraft(buildAdaptiveDraftFromExcelPreview(excelPreview));
+  }
+
+  async function handleAnalyzeGenericMealPlan() {
+    if (!genericPreview || aiMealLoading) return;
+    setAiMealLoading(true);
+    setAiMealNotice(null);
+    try {
+      let documentId: string | undefined;
+      if (
+        selectedFile &&
+        (genericPreview.kind === 'image' ||
+          genericPreview.kind === 'pdf_scanned' ||
+          genericPreview.kind === 'pdf_text')
+      ) {
+        const archived = await archiveDocument({
+          file_name: genericPreview.file_name,
+          mime_type: genericPreview.mime_type,
+          size_bytes: genericPreview.size_bytes,
+          sha256_hex: genericPreview.sha256_hex,
+          status: 'to_verify',
+          destination: 'nutrition_plan',
+          parser_version: genericPreview.parser_version,
+          metadata_json: { kind: genericPreview.kind, adaptive_ai_requested: true },
+          file_blob: selectedFile,
+        });
+        documentId = archived.id;
+      }
+
+      const res = await requestAiMealPlanExtraction({
+        documentId,
+        rawTextPayload: genericPreview.text_excerpt ?? undefined,
+        fileName: genericPreview.file_name,
+        fileSha256: genericPreview.sha256_hex,
+        sizeBytes: genericPreview.size_bytes,
+      });
+
+      if (res.ai_enabled && res.extraction) {
+        const draft = normalizeAdaptiveMealPlanFromAi(res.extraction, {
+          file_name: genericPreview.file_name,
+          sha256_hex: genericPreview.sha256_hex,
+          size_bytes: genericPreview.size_bytes,
+          model_used: res.model_used ?? null,
+          cached: res.cached,
+        });
+        setAdaptiveDraft(draft);
+        showToast(`Piano estratto con AI: ${draft.meals.length} pasti da rivedere.`);
+        return;
+      }
+
+      setAiMealNotice(
+        res.error ??
+          'AI backend non attiva: aperto il parser adattivo locale sul testo estratto.',
+      );
+      setAdaptiveDraft(
+        buildAdaptiveDraftFromRawText(genericPreview.text_excerpt ?? '', {
+          file_name: genericPreview.file_name,
+          sha256_hex: genericPreview.sha256_hex,
+          size_bytes: genericPreview.size_bytes,
+        }),
+      );
+    } catch (err) {
+      setAiMealNotice(err instanceof Error ? err.message : 'Errore analisi piano alimentare.');
+      setAdaptiveDraft(
+        buildAdaptiveDraftFromRawText(genericPreview.text_excerpt ?? '', {
+          file_name: genericPreview.file_name,
+          sha256_hex: genericPreview.sha256_hex,
+          size_bytes: genericPreview.size_bytes,
+        }),
+      );
+    } finally {
+      setAiMealLoading(false);
+    }
+  }
+
+  async function handleConfirmAdaptiveDraft(
+    cleanedDraft: AdaptiveMealPlanDraft,
+    weekStartMonday: string,
+    applyTarget: boolean,
+  ) {
+    if (confirming) return;
+    setConfirming(true);
+    try {
+      const converted = convertAdaptivePlanToImportPreview(cleanedDraft);
+      const res = await confirmExcelImport(
+        converted,
+        {
+          weekStartDate: weekStartMonday,
+          importCatalog: true,
+          importPlan: true,
+          applyProposedTarget: applyTarget && Boolean(cleanedDraft.proposed_targets),
+          proposedTargetOverride:
+            applyTarget && cleanedDraft.proposed_targets
+              ? {
+                  kcal: cleanedDraft.proposed_targets.kcal,
+                  protein_g: cleanedDraft.proposed_targets.protein_g,
+                  carbohydrate_g: cleanedDraft.proposed_targets.carbohydrate_g,
+                  fat_g: cleanedDraft.proposed_targets.fat_g,
+                  fibre_g: cleanedDraft.proposed_targets.fibre_g,
+                  water_ml: null,
+                  valid_from: todayIso,
+                  notes: `Obiettivi confermati da ${cleanedDraft.source_file_name}`,
+                }
+              : undefined,
+          planName: cleanedDraft.plan_title,
+          originalFile: selectedFile,
+        },
+        generateUuid(),
+      );
+      showToast(
+        `Piano attivato: ${res.planned_meals_count} pasti previsti con alternative (0 consumati).`,
+      );
+      setAdaptiveDraft(null);
+      setExcelPreview(null);
+      setGenericPreview(null);
+      setSelectedFile(null);
+      navigate('/alimentazione');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore salvataggio piano adattivo.', 'error');
+    } finally {
+      setConfirming(false);
+    }
+  }
+
   async function handleDownloadDoc(doc: DocumentRecord) {
     if (!doc.storage_path) {
       showToast('File binario non presente nello Storage per questa voce (solo metadati import).', 'error');
@@ -375,17 +569,26 @@ export function DocumentsPage() {
             Archivio privato persistente. I documenti sono letti solo come dati con anteprima, provenienza e conferma esplicita.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-soft btn-sm"
-          onClick={() => {
-            setReceiptFile(null);
-            setReceiptDoc(null);
-            setReceiptOpen(true);
-          }}
-        >
-          <Camera size={16} /> Verifica scontrino
-        </button>
+        <div className="row-wrap" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-soft btn-sm"
+            onClick={() => setWorkoutImportOpen(true)}
+          >
+            <Dumbbell size={16} /> Importa scheda allenamento
+          </button>
+          <button
+            type="button"
+            className="btn btn-soft btn-sm"
+            onClick={() => {
+              setReceiptFile(null);
+              setReceiptDoc(null);
+              setReceiptOpen(true);
+            }}
+          >
+            <Camera size={16} /> Verifica scontrino
+          </button>
+        </div>
       </div>
 
       {/* Upload unificato multi-formato */}
@@ -399,10 +602,10 @@ export function DocumentsPage() {
         </div>
 
         <p className="muted">
-          Supporto strutturato locale (zero AI): <strong>Excel (.xlsx)</strong>, <strong>PDF guida (.pdf)</strong>,{' '}
-          <strong>DOCX</strong>, <strong>CSV</strong>, <strong>TXT/MD</strong>, <strong>JSON</strong> e{' '}
-          <strong>immagini JPG/PNG/WebP</strong>. Altri formati (inclusi HEIC non decodificabili) vengono archiviati
-          con etichetta <em>Estrazione non supportata</em> senza inventare dati.
+          Import adattivo (locale + AI Gemini opzionale lato server): <strong>Excel (.xlsx) di qualsiasi struttura</strong>,{' '}
+          <strong>PDF (.pdf)</strong>, <strong>DOCX</strong>, <strong>CSV</strong>, <strong>TXT/MD</strong>,{' '}
+          <strong>JSON</strong> e <strong>foto/screenshot (JPG/PNG/WebP)</strong> con fase di chiarimento,
+          alternative nei pasti (es. <em>salmone o merluzzo</em>) e import schede allenamento (foto PT, screen multipli e link Hevy).
         </p>
 
         <input
@@ -437,9 +640,33 @@ export function DocumentsPage() {
       </section>
 
       {/* ====================================================================
+          ANTEPRIMA ADATTIVA AI / CHIARIMENTI PIANO ALIMENTARE
+         ==================================================================== */}
+      {aiMealNotice && (
+        <div className="callout callout-amber" role="status">
+          {aiMealNotice}
+        </div>
+      )}
+
+      {adaptiveDraft && (
+        <AdaptiveMealPlanReview
+          draft={adaptiveDraft}
+          initialWeekStart={weekStartDate}
+          confirming={confirming}
+          onConfirm={(cleaned, monday, applyTgt) =>
+            void handleConfirmAdaptiveDraft(cleaned, monday, applyTgt)
+          }
+          onCancel={() => {
+            setAdaptiveDraft(null);
+            setAiMealNotice(null);
+          }}
+        />
+      )}
+
+      {/* ====================================================================
           ANTEPRIMA 1: EXCEL PIANO ALIMENTARE (STRUTTURATO RITMO + FLESSIBILE)
          ==================================================================== */}
-      {excelPreview && (
+      {excelPreview && !adaptiveDraft && (
         <section className="card card-strong stack-md" aria-label="Anteprima importazione Excel">
           <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <div>
@@ -457,15 +684,34 @@ export function DocumentsPage() {
               </p>
             </div>
 
-            {excelPreview.raw_sheets_preview && excelPreview.raw_sheets_preview.length > 0 && (
+            <div className="row-wrap" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={aiMealLoading || confirming}
+                onClick={() => void handleAnalyzeExcelWithAi()}
+              >
+                <Sparkles size={15} />
+                <span>{aiMealLoading ? 'Analisi AI...' : 'Comprendi con AI (opzioni & pasti diversi)'}</span>
+              </button>
               <button
                 type="button"
                 className="btn btn-soft btn-sm"
-                onClick={() => setShowManualMapper((v) => !v)}
+                disabled={aiMealLoading || confirming}
+                onClick={handleOpenLocalAdaptiveReview}
               >
-                {showManualMapper ? 'Nascondi mappatura colonne' : 'Scegli foglio / mappa colonne'}
+                Rivedi opzioni e chiarimenti
               </button>
-            )}
+              {excelPreview.raw_sheets_preview && excelPreview.raw_sheets_preview.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-soft btn-sm"
+                  onClick={() => setShowManualMapper((v) => !v)}
+                >
+                  {showManualMapper ? 'Nascondi mappatura colonne' : 'Scegli foglio / mappa colonne'}
+                </button>
+              )}
+            </div>
           </div>
 
           {existingDuplicateDoc && (
@@ -693,7 +939,7 @@ export function DocumentsPage() {
       {/* ====================================================================
           ANTEPRIMA 2: DOCUMENTI AVANZATI M4 (PDF GUIDA, DOCX, CSV, TXT, JSON, FOTO, NON SUPPORTATI)
          ==================================================================== */}
-      {genericPreview && (
+      {genericPreview && !adaptiveDraft && (
         <section className="card card-strong stack-md" aria-label="Anteprima documento">
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
@@ -925,6 +1171,17 @@ export function DocumentsPage() {
             >
               Annulla
             </button>
+            {genericPreview.status !== 'unsupported' && genericPreview.status !== 'error' && (
+              <button
+                type="button"
+                className="btn btn-soft"
+                disabled={aiMealLoading || confirming}
+                onClick={() => void handleAnalyzeGenericMealPlan()}
+              >
+                <Sparkles size={16} />{' '}
+                {aiMealLoading ? 'Analisi piano...' : 'Estrai piano alimentare (AI / Adattivo)'}
+              </button>
+            )}
             {genericPreview.kind === 'image' && selectedFile && (
               <button
                 type="button"
@@ -1069,6 +1326,12 @@ export function DocumentsPage() {
         initialDocument={receiptDoc}
         planWeekStart={getMondayOfWeek(todayIso)}
         onClose={() => setReceiptOpen(false)}
+      />
+
+      <WorkoutImportSheet
+        open={workoutImportOpen}
+        onClose={() => setWorkoutImportOpen(false)}
+        onImported={() => navigate('/allenamento')}
       />
     </div>
   );

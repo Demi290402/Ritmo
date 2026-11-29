@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Award, Calendar, Dumbbell, Edit3, Play, Plus, Trash2 } from 'lucide-react';
+import { Award, Calendar, Dumbbell, Edit3, Play, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { useApp } from '../../app/AppContext';
 import { formatItalianShortDate } from '../../domain/dates';
 import { formatNumber } from '../../domain/format';
@@ -13,6 +13,7 @@ import {
 import type { WorkoutTemplate } from '../../domain/types';
 import { ActiveSessionView } from './ActiveSessionView';
 import { CardioTab } from './CardioTab';
+import { WorkoutImportSheet } from './WorkoutImportSheet';
 import { WorkoutProgressTab } from './WorkoutProgressTab';
 import { WorkoutTemplateSheet } from './WorkoutTemplateSheet';
 
@@ -32,6 +33,7 @@ export function WorkoutsPage() {
   const [openSessionId, setOpenSessionId] = useState<string | null>(null);
   const [templateSheetOpen, setTemplateSheetOpen] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState<WorkoutTemplate | null>(null);
+  const [importSheetOpen, setImportSheetOpen] = useState(false);
 
   const exercises = dataset?.exercises ?? [];
   const templates = dataset?.workoutTemplates ?? [];
@@ -149,16 +151,25 @@ export function WorkoutsPage() {
             Schede personalizzabili, sessioni persistenti, recupero da timestamp, volume, PR e cardio.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          onClick={() => {
-            setEditingTemplate(null);
-            setTemplateSheetOpen(true);
-          }}
-        >
-          <Plus size={16} /> Nuova scheda
-        </button>
+        <div className="row-wrap" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-soft btn-sm"
+            onClick={() => setImportSheetOpen(true)}
+          >
+            <Sparkles size={15} /> Importa scheda (Foto / Link / AI)
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              setEditingTemplate(null);
+              setTemplateSheetOpen(true);
+            }}
+          >
+            <Plus size={16} /> Nuova scheda
+          </button>
+        </div>
       </div>
 
       {/* Banner sessione in corso o in pausa (A04) */}
@@ -261,16 +272,25 @@ export function WorkoutsPage() {
                 Crea la tua prima scheda (es. Full body A, Gambe B, Upper) scegliendo giorni, esercizi,
                 convenzione di carico e tempi di recupero.
               </p>
-              <button
-                type="button"
-                className="btn btn-terracotta"
-                onClick={() => {
-                  setEditingTemplate(null);
-                  setTemplateSheetOpen(true);
-                }}
-              >
-                <Plus size={16} /> Crea prima scheda
-              </button>
+              <div className="row-wrap" style={{ justifyContent: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-terracotta"
+                  onClick={() => {
+                    setEditingTemplate(null);
+                    setTemplateSheetOpen(true);
+                  }}
+                >
+                  <Plus size={16} /> Crea prima scheda
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  onClick={() => setImportSheetOpen(true)}
+                >
+                  <Sparkles size={16} /> Importa da foto, screenshot o link Hevy
+                </button>
+              </div>
             </div>
           ) : (
             templates.map((tpl) => {
@@ -455,6 +475,12 @@ export function WorkoutsPage() {
         }
         exercisesById={exercisesById}
         onClose={() => setTemplateSheetOpen(false)}
+      />
+
+      {/* Import intelligente schede (foto PT, disegni, screenshot multipli, link Hevy, file) */}
+      <WorkoutImportSheet
+        open={importSheetOpen}
+        onClose={() => setImportSheetOpen(false)}
       />
     </div>
   );

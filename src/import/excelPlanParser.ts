@@ -92,6 +92,7 @@ export interface ParsedPlannedSlotDraft {
   scheduled_time: string;
   recipe_external_id: string;
   servings: number;
+  notes?: string | null;
   source_sheet: string;
   source_row: string;
 }

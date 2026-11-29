@@ -86,7 +86,7 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
       expect(rpcFile.toLowerCase()).toContain('set search_path = public');
     }
 
-    // Edge Function AI opzionale M4 (P04, P05, F08)
+    // Edge Function AI opzionale M4+ (P04, P05, F08, SSRF guard)
     const aiFn = readFileSync(
       resolve(ROOT, 'supabase/functions/ritmo-ai-extract/index.ts'),
       'utf-8',
@@ -95,6 +95,10 @@ describe('Sicurezza statica SQL/RLS, Storage privato e assenza segreti/fixture (
     expect(aiFn).toContain("Deno.env.get('GEMINI_API_KEY')");
     expect(aiFn).toContain(".eq('user_id', userId)");
     expect(aiFn).toContain('ai_extraction_cache');
+    expect(aiFn).toContain('validateSafePublicHttpsUrl');
+    expect(aiFn).toContain('metadata.google.internal');
+    expect(aiFn).toContain("extractionKind === 'meal_plan'");
+    expect(aiFn).toContain("extractionKind === 'workout_routine'");
     expect(aiFn).not.toMatch(/AIza[0-9A-Za-z\-_]{20,}/);
 
     // Edge Function Web Push M5 (P05, N04)
