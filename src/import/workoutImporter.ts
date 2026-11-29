@@ -347,27 +347,111 @@ export function parseWorkoutTextDeterministic(
   const routineHeadingRe =
     /^(?:scheda|giorno|routine|day|allenamento|workout|upper|lower|push|pull|legs|full\s*body)\b/i;
 
-  // Riconosce pattern tipo "4x8", "3 x 10-12", "4 serie da 8", "3x12"
+  // Riconosce pattern tipo "4x8", "3 x 10-12", "3x12"
   const setsRepsRe = /(\d+)\s*[x×]\s*(\d+)(?:\s*[-–]\s*(\d+))?/i;
+  // Riconosce anche formato testo condiviso da Hevy: "Set 1: 60 kg × 8" / "Serie 1: 60 kg x 8" / "Set 1: 12 reps"
+  const hevySetLineRe =
+    /^(?:set|serie|warm\s*up|riscaldamento|drop\s*set)\s*\d*\s*[:\-]\s*(?:(\d+(?:[.,]\d+)?)\s*kg\s*[x×]\s*(\d+)(?:\s*[-–]\s*(\d+))?|(\d+)(?:\s*[-–]\s*(\d+))?\s*(?:reps?|rip))/i;
   const loadRe = /(\d+(?:[.,]\d+)?)\s*kg\b/i;
   const restRe = /(?:rec(?:upero)?|rest|pausa)\s*[:=]?\s*(\d+)\s*(s|sec|min|'|")?/i;
 
+  let pendingHevyExercise: {
+    name: string;
+    workingSets: number;
+    reps: number[];
+    weights: number[];
+    warmupCount: number;
+    lineIdx: number;
+  } | null = null;
+
+  const flushPendingHevyExercise = () => {
+    if (!pendingHevyExercise) return;
+    const item = pendingHevyExercise;
+    pendingHevyExercise = null;
+    if (item.workingSets === 0 && item.warmupCount === 0) return;
+    const target = ensureRoutine();
+    const setsCount = Math.max(1, item.workingSets || item.warmupCount);
+    const repMin = item.reps.length > 0 ? Math.min(...item.reps) : 10;
+    const repMax = item.reps.length > 0 ? Math.max(...item.reps) : repMin;
+    const initialLoad = item.weights.length > 0 ? item.weights[0] : null;
+    target.exercises.push({
+      id: `det-hevy-ex-${item.lineIdx}`,
+      exercise_name: item.name,
+      muscle_group: inferMuscleGroupFromText(item.name),
+      target_sets: setsCount,
+      rep_range_min: repMin,
+      rep_range_max: repMax,
+      initial_load_kg: initialLoad,
+      load_type: inferLoadTypeFromText(item.name),
+      rest_seconds: 90,
+      notes: item.warmupCount > 0 ? `+${item.warmupCount} serie di riscaldamento` : null,
+      source_image_index: null,
+      source_label: sourceLabel,
+      needs_clarification: false,
+      clarification_question: null,
+      dedup_status: 'unique',
+      dedup_note: null,
+      included: true,
+    });
+  };
+
   lines.forEach((line, idx) => {
-    const setsMatch = line.match(setsRepsRe);
-    if (!setsMatch && routineHeadingRe.test(line) && line.length <= 70) {
-      currentRoutine = {
-        id: `det-r-${routines.length + 1}`,
-        name: line.replace(/[:\-–]+$/, '').trim(),
-        weekdays: [],
-        estimated_minutes: 60,
-        notes: `Estratta da ${sourceLabel}`,
-        exercises: [],
-        included: true,
-      };
-      routines.push(currentRoutine);
+    // 1. Controlla formato multi-riga Hevy ("Set 1: 60 kg × 8")
+    const hevySetMatch = line.match(hevySetLineRe);
+    if (hevySetMatch && pendingHevyExercise) {
+      const isWarmup = /^(?:warm\s*up|riscaldamento)/i.test(line);
+      if (isWarmup) {
+        pendingHevyExercise.warmupCount += 1;
+      } else {
+        pendingHevyExercise.workingSets += 1;
+        const w = hevySetMatch[1] ? Number(hevySetMatch[1].replace(',', '.')) : null;
+        const r1 = Number(hevySetMatch[2] ?? hevySetMatch[4]);
+        const r2 = hevySetMatch[3] ?? hevySetMatch[5] ? Number(hevySetMatch[3] ?? hevySetMatch[5]) : null;
+        if (w !== null && Number.isFinite(w)) pendingHevyExercise.weights.push(w);
+        if (Number.isFinite(r1) && r1 > 0) pendingHevyExercise.reps.push(r1);
+        if (r2 !== null && Number.isFinite(r2) && r2 > 0) pendingHevyExercise.reps.push(r2);
+      }
       return;
     }
 
+    const setsMatch = line.match(setsRepsRe);
+    if (!setsMatch) {
+      // Controlla se la riga successiva è un "Set 1:" di Hevy -> allora questa riga è il nome dell'esercizio!
+      const nextLine = lines[idx + 1] ?? '';
+      if (hevySetLineRe.test(nextLine)) {
+        flushPendingHevyExercise();
+        pendingHevyExercise = {
+          name: line.replace(/^[-•*\d.)\s]+/, '').trim(),
+          workingSets: 0,
+          reps: [],
+          weights: [],
+          warmupCount: 0,
+          lineIdx: idx,
+        };
+        return;
+      }
+
+      flushPendingHevyExercise();
+      if (
+        (routineHeadingRe.test(line) ||
+          (idx === 0 && lines.some((l) => hevySetLineRe.test(l)))) &&
+        line.length <= 70
+      ) {
+        currentRoutine = {
+          id: `det-r-${routines.length + 1}`,
+          name: line.replace(/[:\-–]+$/, '').trim(),
+          weekdays: [],
+          estimated_minutes: 60,
+          notes: `Estratta da ${sourceLabel}`,
+          exercises: [],
+          included: true,
+        };
+        routines.push(currentRoutine);
+      }
+      return;
+    }
+
+    flushPendingHevyExercise();
     if (setsMatch) {
       const target = ensureRoutine();
       const targetSets = Math.max(1, Math.min(20, Number(setsMatch[1])));
@@ -415,6 +499,7 @@ export function parseWorkoutTextDeterministic(
       });
     }
   });
+  flushPendingHevyExercise();
 
   const nonEmptyRoutines = routines.filter((r) => r.exercises.length > 0);
   const warnings: string[] = [];

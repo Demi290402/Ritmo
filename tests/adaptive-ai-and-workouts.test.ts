@@ -348,4 +348,30 @@ describe('Import schede allenamento (Hevy link, multi-screenshot dedup, routine 
     expect(res.routines[0].exercises[0].dedup_status).toBe('shared_across_routines');
     expect(res.routines[1].exercises[1].dedup_status).toBe('shared_across_routines');
   });
+
+  it('parsa il formato testo condiviso multi-riga di Hevy (Set 1: 60 kg × 8 + Warm up)', () => {
+    const hevyText = [
+      'A - Petto e spalle',
+      'Bench Press (Barbell)',
+      'Warm up: 40 kg × 10',
+      'Set 1: 70 kg × 8',
+      'Set 2: 70 kg × 8',
+      'Set 3: 70 kg × 6',
+      'Lateral Raise (Dumbbell)',
+      'Set 1: 10 kg × 12',
+      'Set 2: 10 kg × 15',
+    ].join('\n');
+
+    const res = parseWorkoutTextDeterministic(hevyText, 'Hevy testo');
+    expect(res.routines).toHaveLength(1);
+    expect(res.routines[0].name).toBe('A - Petto e spalle');
+    expect(res.routines[0].exercises).toHaveLength(2);
+    expect(res.routines[0].exercises[0].exercise_name).toBe('Bench Press (Barbell)');
+    expect(res.routines[0].exercises[0].target_sets).toBe(3);
+    expect(res.routines[0].exercises[0].rep_range_min).toBe(6);
+    expect(res.routines[0].exercises[0].rep_range_max).toBe(8);
+    expect(res.routines[0].exercises[0].initial_load_kg).toBe(70);
+    expect(res.routines[0].exercises[0].notes).toContain('riscaldamento');
+    expect(res.routines[0].exercises[1].load_type).toBe('dumbbell_per_hand');
+  });
 });

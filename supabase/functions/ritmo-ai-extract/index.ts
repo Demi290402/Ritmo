@@ -193,6 +193,26 @@ function extractHevyRoutineFromHtml(html: string, sourceUrl: string): Record<str
   };
 }
 
+function extractHevyMetadataFromHtml(html: string): { title: string | null; exerciseCount: number | null } | null {
+  const match = html.match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]) as Record<string, unknown>;
+    const props = parsed.props as Record<string, unknown> | undefined;
+    const pageProps = props?.pageProps as Record<string, unknown> | undefined;
+    const meta = pageProps?.metadata as Record<string, unknown> | undefined;
+    if (!meta) return null;
+    const title = typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null;
+    const count =
+      typeof meta.exercise_count === 'number' && Number.isFinite(meta.exercise_count)
+        ? meta.exercise_count
+        : null;
+    return { title, exerciseCount: count };
+  } catch {
+    return null;
+  }
+}
+
 function stripHtmlToPlainText(html: string): string {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, '\n')
@@ -207,6 +227,32 @@ function stripHtmlToPlainText(html: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim()
     .slice(0, 30_000);
+}
+
+function describeGeminiErrorForUser(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (err instanceof Error && err.name === 'AbortError') {
+    return 'Tempo massimo analisi AI superato (timeout). Riprova o usa la modifica manuale.';
+  }
+  if (msg.startsWith('GEMINI_HTTP_400')) {
+    return 'Richiesta rifiutata da Gemini (HTTP 400): verifica che GEMINI_API_KEY sia valida e senza virgolette/spazi extra nei Secrets Supabase.';
+  }
+  if (msg.startsWith('GEMINI_HTTP_403')) {
+    return 'Accesso negato da Gemini (HTTP 403): verifica i permessi della chiave GEMINI_API_KEY su Google AI Studio.';
+  }
+  if (msg.startsWith('GEMINI_HTTP_404')) {
+    return 'Modello Gemini non trovato (HTTP 404): imposta GEMINI_MODEL="gemini-2.5-flash" nei Secrets Supabase.';
+  }
+  if (msg.startsWith('GEMINI_HTTP_429')) {
+    return 'Quota o limite richieste Gemini raggiunto (HTTP 429): attendi qualche istante e riprova.';
+  }
+  if (msg.startsWith('GEMINI_HTTP_')) {
+    return `Risposta provider AI non riuscita (${msg.replace('GEMINI_', '')}).`;
+  }
+  if (msg.startsWith('GEMINI_EMPTY_RESPONSE') || msg.startsWith('GEMINI_INVALID_JSON')) {
+    return 'Il modello AI non ha restituito un JSON strutturato leggibile per questo contenuto. Riprova o usa foto/testo più nitidi.';
+  }
+  return 'Analisi AI non riuscita: puoi comunque modificare o compilare i dati nell’anteprima.';
 }
 
 async function callGeminiJson(params: {
@@ -235,19 +281,63 @@ async function callGeminiJson(params: {
     });
 
     if (!geminiResp.ok) {
-      throw new Error(`HTTP_${geminiResp.status}`);
+      let detail = '';
+      try {
+        const errJson = (await geminiResp.json()) as { error?: { status?: string; message?: string } };
+        detail = errJson?.error?.status || errJson?.error?.message?.slice(0, 120) || '';
+      } catch {
+        // ignore body parse error
+      }
+      console.error(`[ritmo-ai-extract] Gemini HTTP ${geminiResp.status}: ${detail}`);
+      throw new Error(`GEMINI_HTTP_${geminiResp.status}`);
     }
 
     const raw = (await geminiResp.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     };
-    const rawText = raw.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-    const cleaned = rawText
+    const allParts = raw.candidates?.[0]?.content?.parts ?? [];
+    // Gemini 2.5 Flash/Pro può includere una part con `thought: true` prima del JSON finale!
+    const textParts = allParts
+      .filter((p) => !p.thought && typeof p.text === 'string' && p.text.trim().length > 0)
+      .map((p) => p.text!.trim());
+    const rawText =
+      textParts.join('\n') ||
+      allParts
+        .filter((p) => typeof p.text === 'string')
+        .map((p) => p.text!.trim())
+        .pop() ||
+      '';
+
+    if (!rawText) {
+      console.error('[ritmo-ai-extract] Empty Gemini response candidates');
+      throw new Error('GEMINI_EMPTY_RESPONSE');
+    }
+
+    let cleaned = rawText
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
       .trim();
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+
+    // Se il modello ha anteposto testo prima del JSON, isola il blocco {...}
+    if (!cleaned.startsWith('{')) {
+      const firstBrace = cleaned.indexOf('{');
+      const lastBrace = cleaned.lastIndexOf('}');
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+      }
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    } catch (jsonErr) {
+      console.error('[ritmo-ai-extract] Invalid JSON from Gemini:', jsonErr, cleaned.slice(0, 240));
+      throw new Error('GEMINI_INVALID_JSON');
+    }
+
     return {
       parsed,
       promptTokens: raw.usageMetadata?.promptTokenCount ?? null,
@@ -337,6 +427,21 @@ Deno.serve(async (req: Request) => {
             cached: false,
             model_used: null,
             extraction: hevyExtracted,
+          });
+        }
+
+        // Hevy oggi carica gli esercizi solo via JavaScript nel browser ("Loading...") esponendo nell'HTML solo i metadati!
+        const hevyMeta = extractHevyMetadataFromHtml(rawHtml);
+        if (hevyMeta) {
+          const titleLabel = hevyMeta.title ? `«${hevyMeta.title}»` : 'questa routine';
+          const countLabel =
+            hevyMeta.exerciseCount !== null ? ` (${hevyMeta.exerciseCount} esercizi)` : '';
+          return jsonResponse({
+            ai_enabled: aiEnabled && Boolean(geminiKey),
+            powered_by: 'deterministic_hevy',
+            error:
+              `Routine Hevy trovata: ${titleLabel}${countLabel}. Hevy però carica l’elenco degli esercizi solo via JavaScript nel browser (non nell’HTML pubblico). ` +
+              `Per importarla in 5 secondi: carica 1–2 screenshot della routine nel tab «Foto / Screen» (l’AI li legge e rimuove eventuali esercizi sovrapposti) oppure usa «Condividi testo / Copia» da Hevy e incollalo nel tab «File / Testo».`,
           });
         }
       }
@@ -535,15 +640,9 @@ Deno.serve(async (req: Request) => {
         extraction: safeExtraction,
       });
     } catch (err) {
+      console.error('[ritmo-ai-extract:receipt]', err);
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      return jsonResponse(
-        {
-          error: isAbort
-            ? 'Tempo massimo estrazione AI superato: usa la verifica manuale.'
-            : 'Estrazione AI non riuscita: il file resta archiviato e verificabile manualmente.',
-        },
-        isAbort ? 504 : 502,
-      );
+      return jsonResponse({ error: describeGeminiErrorForUser(err) }, isAbort ? 504 : 502);
     }
   }
 
@@ -704,15 +803,9 @@ Deno.serve(async (req: Request) => {
         extraction: parsed,
       });
     } catch (err) {
+      console.error('[ritmo-ai-extract:meal_plan]', err);
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      return jsonResponse(
-        {
-          error: isAbort
-            ? 'Tempo massimo analisi AI del piano superato: puoi usare il parser adattivo locale.'
-            : 'Analisi AI del piano non riuscita: puoi comunque rivedere e modificare il piano localmente.',
-        },
-        isAbort ? 504 : 502,
-      );
+      return jsonResponse({ error: describeGeminiErrorForUser(err) }, isAbort ? 504 : 502);
     }
   }
 
@@ -886,15 +979,9 @@ Deno.serve(async (req: Request) => {
         extraction: parsed,
       });
     } catch (err) {
+      console.error('[ritmo-ai-extract:workout_routine]', err);
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      return jsonResponse(
-        {
-          error: isAbort
-            ? 'Tempo massimo analisi AI della scheda superato.'
-            : 'Analisi AI della scheda non riuscita: puoi modificare o compilare gli esercizi nell’anteprima.',
-        },
-        isAbort ? 504 : 502,
-      );
+      return jsonResponse({ error: describeGeminiErrorForUser(err) }, isAbort ? 504 : 502);
     }
   }
 

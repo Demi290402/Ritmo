@@ -575,8 +575,32 @@ export function WorkoutImportSheet({ open, onClose, onImported }: WorkoutImportS
             </div>
 
             {notice && (
-              <div className="callout callout-amber" style={{ fontSize: '0.83rem' }}>
-                {notice}
+              <div className="callout callout-amber stack-xs" style={{ fontSize: '0.83rem' }}>
+                <div>{notice}</div>
+                {sourceTab === 'link' && (
+                  <div className="row-wrap" style={{ gap: 6, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-soft btn-sm"
+                      onClick={() => {
+                        setSourceTab('photos');
+                        setNotice(null);
+                      }}
+                    >
+                      <Camera size={14} /> Carica screenshot Hevy
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-soft btn-sm"
+                      onClick={() => {
+                        setSourceTab('file_text');
+                        setNotice(null);
+                      }}
+                    >
+                      <FileText size={14} /> Incolla testo da Hevy
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
