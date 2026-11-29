@@ -15,7 +15,13 @@ import {
 import { useApp } from '../../app/AppContext';
 import { getMondayOfWeek } from '../../domain/dates';
 import { formatEuro, formatFileSize, formatGrams, formatKcal, formatNumber } from '../../domain/format';
-import { parseExcelMealPlan, type ExcelImportPreview } from '../../import/excelPlanParser';
+import {
+  parseExcelMealPlan,
+  parseExcelWithManualMapping,
+  type ExcelImportPreview,
+  type ManualExcelMappingConfig,
+} from '../../import/excelPlanParser';
+import { ExcelColumnMapperCard } from './ExcelColumnMapperCard';
 import {
   parseGenericDocument,
   type ParsedDocumentPreview,
@@ -43,8 +49,10 @@ export function DocumentsPage() {
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
 
-  // Anteprima Excel (M1, intatta)
+  // Anteprima Excel (M1 strutturato + flessibile multi-layout + mappatura colonne)
   const [excelPreview, setExcelPreview] = useState<ExcelImportPreview | null>(null);
+  const [selectedExcelBuffer, setSelectedExcelBuffer] = useState<ArrayBuffer | null>(null);
+  const [showManualMapper, setShowManualMapper] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [confirmMutationId, setConfirmMutationId] = useState<string>(() => generateUuid());
 
@@ -90,13 +98,15 @@ export function DocumentsPage() {
     try {
       const buf = await file.arrayBuffer();
 
-      // 1. Excel (.xlsx) -> parser strutturato deterministico M1 (I01–I13 intatti!)
+      // 1. Excel (.xlsx) -> parser strutturato Ritmo (I01–I13) con fallback automatico flessibile multi-layout + mappatura colonne
       if (lowerName.endsWith('.xlsx')) {
         const parsed = await parseExcelMealPlan(buf, file.name);
         setExcelPreview(parsed);
+        setSelectedExcelBuffer(buf);
+        setShowManualMapper(parsed.import_mode === 'manual_mapping_needed');
         setSelectedFile(file);
         setConfirmMutationId(generateUuid());
-        setImportCatalog(true);
+        setImportCatalog(parsed.counts.foods > 0 || parsed.counts.recipes > 0);
         setImportPlan(parsed.counts.planned_meal_occurrences > 0);
         setApplyGuideTarget(false);
         if (parsed.guide) {
@@ -279,8 +289,65 @@ export function DocumentsPage() {
       showToast('Anteprima annullata: nessun alimento, piano o target è stato modificato.');
     } finally {
       setExcelPreview(null);
+      setSelectedExcelBuffer(null);
+      setShowManualMapper(false);
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  async function handleApplyManualExcelMapping(config: ManualExcelMappingConfig) {
+    if (!selectedExcelBuffer || !excelPreview) return;
+    setParsing(true);
+    try {
+      const remapped = await parseExcelWithManualMapping(
+        selectedExcelBuffer,
+        excelPreview.file_name,
+        config,
+      );
+      setExcelPreview(remapped);
+      setConfirmMutationId(generateUuid());
+      setImportCatalog(remapped.counts.foods > 0 || remapped.counts.recipes > 0);
+      setImportPlan(remapped.counts.planned_meal_occurrences > 0);
+      setShowManualMapper(remapped.counts.foods === 0 && remapped.counts.planned_meal_occurrences === 0);
+      showToast(
+        `Anteprima aggiornata: ${remapped.counts.foods} alimenti, ${remapped.counts.recipes} ricette, ${remapped.counts.planned_meal_occurrences} pasti.`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore nella mappatura colonne.', 'error');
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  async function handleArchiveOnlyExcel() {
+    if (!excelPreview || confirming) return;
+    setConfirming(true);
+    try {
+      await archiveDocument({
+        file_name: excelPreview.file_name,
+        mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size_bytes: excelPreview.size_bytes,
+        sha256_hex: excelPreview.sha256_hex,
+        status: 'uploaded',
+        destination: 'archive',
+        parser_version: excelPreview.parser_version,
+        metadata_json: {
+          sheets_found: excelPreview.sheets_found,
+          archived_without_import: true,
+        },
+        file_blob: selectedFile,
+      });
+      showToast('File Excel archiviato privatamente senza modificare catalogo o piano.');
+      setExcelPreview(null);
+      setSelectedExcelBuffer(null);
+      setShowManualMapper(false);
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore archiviazione Excel.', 'error');
+    } finally {
+      setConfirming(false);
     }
   }
 
@@ -357,19 +424,35 @@ export function DocumentsPage() {
       </section>
 
       {/* ====================================================================
-          ANTEPRIMA 1: EXCEL PIANO ALIMENTARE (M1 I01–I13 INTATTO)
+          ANTEPRIMA 1: EXCEL PIANO ALIMENTARE (STRUTTURATO RITMO + FLESSIBILE)
          ==================================================================== */}
       {excelPreview && (
         <section className="card card-strong stack-md" aria-label="Anteprima importazione Excel">
-          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <div>
-              <span className="badge badge-forest">Anteprima Excel da confermare</span>
+              <span
+                className={`badge ${
+                  excelPreview.import_mode === 'manual_mapping_needed' ? 'badge-amber' : 'badge-forest'
+                }`}
+              >
+                {excelPreview.import_mode_label ?? 'Anteprima Excel da confermare'}
+              </span>
               <h2 style={{ fontSize: '1.2rem', marginTop: 6 }}>{excelPreview.file_name}</h2>
               <p className="muted tnum">
                 {formatFileSize(excelPreview.size_bytes)} · SHA-256 {excelPreview.sha256_hex.slice(0, 12)}… ·{' '}
-                {excelPreview.sheets_found.length} fogli riconosciuti ({excelPreview.sheets_found.join(', ')})
+                {excelPreview.sheets_found.length} fogli ({excelPreview.sheets_found.join(', ')})
               </p>
             </div>
+
+            {excelPreview.raw_sheets_preview && excelPreview.raw_sheets_preview.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-soft btn-sm"
+                onClick={() => setShowManualMapper((v) => !v)}
+              >
+                {showManualMapper ? 'Nascondi mappatura colonne' : 'Scegli foglio / mappa colonne'}
+              </button>
+            )}
           </div>
 
           {existingDuplicateDoc && (
@@ -385,12 +468,34 @@ export function DocumentsPage() {
             </div>
           )}
 
+          {excelPreview.warnings.length > 0 && (
+            <div className="callout callout-amber stack-xs">
+              {excelPreview.warnings.map((w, idx) => (
+                <div key={idx} style={{ fontSize: '0.84rem' }}>
+                  • {w}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {showManualMapper && excelPreview.raw_sheets_preview && (
+            <ExcelColumnMapperCard
+              sheets={excelPreview.raw_sheets_preview}
+              busy={parsing}
+              onApplyMapping={handleApplyManualExcelMapping}
+            />
+          )}
+
           <div className="kpi-grid kpi-grid-4">
             <div className="kpi-box">
               <span className="kpi-label">Alimenti</span>
               <span className="kpi-value">{excelPreview.counts.foods}</span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Header R{excelPreview.header_provenance['Alimenti'] ?? '?'}
+                {excelPreview.header_provenance['Alimenti']
+                  ? `Header R${excelPreview.header_provenance['Alimenti']}`
+                  : excelPreview.counts.foods > 0
+                    ? 'Rilevati dal foglio'
+                    : 'Facoltativi'}
               </span>
             </div>
             <div className="kpi-box">
@@ -399,8 +504,9 @@ export function DocumentsPage() {
                 {excelPreview.counts.recipes} · {excelPreview.counts.recipe_ingredient_links}
               </span>
               <span className="muted" style={{ fontSize: '0.72rem' }}>
-                Pasti R{excelPreview.header_provenance['Pasti'] ?? '?'} / Ing. R
-                {excelPreview.header_provenance['Ingredienti'] ?? '?'}
+                {excelPreview.header_provenance['Pasti']
+                  ? `Pasti R${excelPreview.header_provenance['Pasti']} / Ing. R${excelPreview.header_provenance['Ingredienti'] ?? '?'}`
+                  : 'Pasti riconosciuti'}
               </span>
             </div>
             <div className="kpi-box">
@@ -417,108 +523,151 @@ export function DocumentsPage() {
             </div>
           </div>
 
-          <div className="grid-2">
-            <div className="card stack-xs">
-              <h3 className="card-title">Media settimanale del piano</h3>
-              <div className="tnum" style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--forest-ink)' }}>
-                {formatNumber(excelPreview.daily_average.kcal, 2)} kcal / giorno
+          {excelPreview.counts.planned_meal_occurrences > 0 && (
+            <div className="grid-2">
+              <div className="card stack-xs">
+                <h3 className="card-title">Media settimanale del piano</h3>
+                <div className="tnum" style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--forest-ink)' }}>
+                  {excelPreview.daily_average.kcal > 0
+                    ? `${formatNumber(excelPreview.daily_average.kcal, 2)} kcal / giorno`
+                    : 'kcal non indicate nel file'}
+                </div>
+                <div className="tnum subtitle">
+                  Proteine {formatGrams(excelPreview.daily_average.protein_g, 2)} · Carboidrati{' '}
+                  {formatGrams(excelPreview.daily_average.carbohydrate_g, 2)} · Grassi{' '}
+                  {formatGrams(excelPreview.daily_average.fat_g, 2)} · Fibre{' '}
+                  {formatGrams(excelPreview.daily_average.fibre_g, 2)}
+                </div>
+                {excelPreview.import_mode === 'structured_ritmo' && x1Recipe && (
+                  <div className="callout callout-amber" style={{ marginTop: 6 }}>
+                    <strong>{x1Recipe.external_source_id} ({x1Recipe.name})</strong>: voce manuale stimata (
+                    {formatKcal(x1Recipe.computed_totals.kcal)}, {formatEuro(x1Recipe.computed_totals.planned_cost_eur)}).
+                    Nessun ingrediente inventato.
+                  </div>
+                )}
               </div>
-              <div className="tnum subtitle">
-                Proteine {formatGrams(excelPreview.daily_average.protein_g, 2)} · Carboidrati{' '}
-                {formatGrams(excelPreview.daily_average.carbohydrate_g, 2)} · Grassi{' '}
-                {formatGrams(excelPreview.daily_average.fat_g, 2)} · Fibre{' '}
-                {formatGrams(excelPreview.daily_average.fibre_g, 2)}
-              </div>
-              {x1Recipe && (
-                <div className="callout callout-amber" style={{ marginTop: 6 }}>
-                  <strong>{x1Recipe.external_source_id} ({x1Recipe.name})</strong>: voce manuale stimata (
-                  {formatKcal(x1Recipe.computed_totals.kcal)}, {formatEuro(x1Recipe.computed_totals.planned_cost_eur)}).
-                  Nessun ingrediente inventato.
+
+              {excelPreview.import_mode === 'structured_ritmo' ? (
+                <div className="card stack-xs">
+                  <h3 className="card-title">Costi separati (dispensa vuota)</h3>
+                  <div className="data-table-wrap">
+                    <table className="data-table">
+                      <tbody>
+                        <tr>
+                          <td>Costo porzioni ingredienti</td>
+                          <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.planned_ingredient_portions)}</strong></td>
+                        </tr>
+                        <tr>
+                          <td>Confezioni da acquistare (cassa)</td>
+                          <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.initial_checkout_empty_pantry)}</strong></td>
+                        </tr>
+                        <tr>
+                          <td>Cena fuori stimata (separata)</td>
+                          <td className="num-col">{formatEuro(excelPreview.costs_eur.separate_restaurant_estimate)}</td>
+                        </tr>
+                        <tr>
+                          <td>Totale teorico piano (porzioni + cena)</td>
+                          <td className="num-col">{formatEuro(excelPreview.costs_eur.plan_portions_plus_restaurant)}</td>
+                        </tr>
+                        <tr>
+                          <td>Speso reale (acquisti datati)</td>
+                          <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.actual_purchases_created)}</strong></td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
+                <div className="card stack-xs">
+                  <h3 className="card-title">Anteprima primi pasti riconosciuti</h3>
+                  <div className="stack-xs" style={{ fontSize: '0.84rem' }}>
+                    {excelPreview.daily_template.slice(0, 3).map((d) => (
+                      <div key={d.weekday_index} className="callout" style={{ padding: '8px 10px' }}>
+                        <strong>{d.weekday}</strong>:{' '}
+                        {d.slots
+                          .map((s) => {
+                            const rec = excelPreview.recipes.find(
+                              (r) => r.external_source_id === s.recipe_external_id,
+                            );
+                            return `${s.slot_type} (${rec?.name ?? s.recipe_external_id})`;
+                          })
+                          .join(' · ')}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
+          )}
 
-            <div className="card stack-xs">
-              <h3 className="card-title">Costi separati (dispensa vuota)</h3>
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <tbody>
-                    <tr>
-                      <td>Costo porzioni ingredienti</td>
-                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.planned_ingredient_portions)}</strong></td>
-                    </tr>
-                    <tr>
-                      <td>Confezioni da acquistare (cassa)</td>
-                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.initial_checkout_empty_pantry)}</strong></td>
-                    </tr>
-                    <tr>
-                      <td>Cena fuori stimata (separata)</td>
-                      <td className="num-col">{formatEuro(excelPreview.costs_eur.separate_restaurant_estimate)}</td>
-                    </tr>
-                    <tr>
-                      <td>Totale teorico piano (porzioni + cena)</td>
-                      <td className="num-col">{formatEuro(excelPreview.costs_eur.plan_portions_plus_restaurant)}</td>
-                    </tr>
-                    <tr>
-                      <td>Speso reale (acquisti datati)</td>
-                      <td className="num-col"><strong>{formatEuro(excelPreview.costs_eur.actual_purchases_created)}</strong></td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          <div className="card stack-sm">
-            <h3 className="card-title">Scegli cosa importare e da quale lunedì</h3>
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input type="checkbox" checked={importCatalog} onChange={(e) => setImportCatalog(e.target.checked)} />
-              <span>
-                Importa catalogo: <strong>{excelPreview.counts.foods} alimenti</strong> e{' '}
-                <strong>{excelPreview.counts.recipes} ricette</strong>
-              </span>
-            </label>
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input type="checkbox" checked={importPlan} onChange={(e) => setImportPlan(e.target.checked)} />
-              <span>
-                Importa piano settimanale ({excelPreview.counts.planned_meal_occurrences} pasti previsti; 0 consumati)
-              </span>
-            </label>
-            {importPlan && (
-              <div className="field" style={{ maxWidth: 320, marginLeft: 24 }}>
-                <label htmlFor="week-start-input">Settimana di inizio (lunedì)</label>
-                <input
-                  id="week-start-input"
-                  className="input tnum"
-                  type="date"
-                  value={weekStartDate}
-                  onChange={(e) => setWeekStartDate(getMondayOfWeek(e.target.value))}
-                />
-              </div>
-            )}
-
-            {excelPreview.guide && (
-              <div className="callout stack-sm" style={{ marginTop: 6 }}>
-                <div className="row" style={{ gap: 6 }}>
-                  <Info size={16} color="var(--forest)" />
-                  <strong>Foglio Guida: proposta obiettivi (facoltativa)</strong>
-                </div>
+          {(excelPreview.counts.foods > 0 ||
+            excelPreview.counts.recipes > 0 ||
+            excelPreview.counts.planned_meal_occurrences > 0) && (
+            <div className="card stack-sm">
+              <h3 className="card-title">Scegli cosa importare e da quale lunedì</h3>
+              {(excelPreview.counts.foods > 0 || excelPreview.counts.recipes > 0) && (
                 <label className="row" style={{ cursor: 'pointer' }}>
-                  <input type="checkbox" checked={applyGuideTarget} onChange={(e) => setApplyGuideTarget(e.target.checked)} />
-                  <span>Applica obiettivi giornalieri proposti al mio profilo ({excelPreview.guide.kcal_source_cell ?? 'media'})</span>
+                  <input type="checkbox" checked={importCatalog} onChange={(e) => setImportCatalog(e.target.checked)} />
+                  <span>
+                    Importa catalogo: <strong>{excelPreview.counts.foods} alimenti</strong> e{' '}
+                    <strong>{excelPreview.counts.recipes} ricette</strong>
+                  </span>
                 </label>
-              </div>
-            )}
-          </div>
+              )}
+              {excelPreview.counts.planned_meal_occurrences > 0 && (
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input type="checkbox" checked={importPlan} onChange={(e) => setImportPlan(e.target.checked)} />
+                  <span>
+                    Importa piano settimanale ({excelPreview.counts.planned_meal_occurrences} pasti previsti; 0 consumati)
+                  </span>
+                </label>
+              )}
+              {importPlan && excelPreview.counts.planned_meal_occurrences > 0 && (
+                <div className="field" style={{ maxWidth: 320, marginLeft: 24 }}>
+                  <label htmlFor="week-start-input">Settimana di inizio (lunedì)</label>
+                  <input
+                    id="week-start-input"
+                    className="input tnum"
+                    type="date"
+                    value={weekStartDate}
+                    onChange={(e) => setWeekStartDate(getMondayOfWeek(e.target.value))}
+                  />
+                </div>
+              )}
 
-          <div className="row" style={{ justifyContent: 'flex-end', gap: 10 }}>
+              {excelPreview.guide && (
+                <div className="callout stack-sm" style={{ marginTop: 6 }}>
+                  <div className="row" style={{ gap: 6 }}>
+                    <Info size={16} color="var(--forest)" />
+                    <strong>Foglio Guida: proposta obiettivi (facoltativa)</strong>
+                  </div>
+                  <label className="row" style={{ cursor: 'pointer' }}>
+                    <input type="checkbox" checked={applyGuideTarget} onChange={(e) => setApplyGuideTarget(e.target.checked)} />
+                    <span>Applica obiettivi giornalieri proposti al mio profilo ({excelPreview.guide.kcal_source_cell ?? 'media'})</span>
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="row-wrap" style={{ justifyContent: 'flex-end', gap: 10 }}>
             <button type="button" className="btn" disabled={confirming} onClick={() => void handleCancelExcelPreview()}>
-              Annulla senza importare
+              Annulla
+            </button>
+            <button type="button" className="btn btn-soft" disabled={confirming} onClick={() => void handleArchiveOnlyExcel()}>
+              Archivia solo file
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={confirming || (!importCatalog && !importPlan && !applyGuideTarget)}
+              disabled={
+                confirming ||
+                (excelPreview.counts.foods === 0 &&
+                  excelPreview.counts.recipes === 0 &&
+                  excelPreview.counts.planned_meal_occurrences === 0 &&
+                  !applyGuideTarget) ||
+                (!importCatalog && !importPlan && !applyGuideTarget)
+              }
               onClick={() => void handleConfirmExcel()}
             >
               <CheckCircle2 size={17} />

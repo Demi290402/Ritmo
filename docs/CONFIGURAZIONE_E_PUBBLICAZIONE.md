@@ -41,10 +41,10 @@ Apri `http://127.0.0.1:5173`.
 3. Configura **Supabase Auth**:
    - **Email/Password**: attivo in *Authentication → Providers → Email*.
    - **URL Configuration**:
-     - *Site URL*: `https://ritmo-bkh.pages.dev` (o `http://127.0.0.1:5173` in locale)
-     - *Redirect URLs*: `https://ritmo-bkh.pages.dev/**`, `https://*.ritmo-bkh.pages.dev/**`, `http://127.0.0.1:5173/**`, `http://localhost:5173/**`
+     - *Site URL*: `https://ritm0.pages.dev` (o `http://127.0.0.1:5173` in locale)
+     - *Redirect URLs*: `https://ritm0.pages.dev/**`, `https://*.ritm0.pages.dev/**`, `http://127.0.0.1:5173/**`, `http://localhost:5173/**`
    - **Google OAuth** (Google Cloud progetto `ritmo-516011`):
-     - *Origini JavaScript autorizzate*: `https://ritmo-bkh.pages.dev`, `http://127.0.0.1:5173`, `http://localhost:5173`
+     - *Origini JavaScript autorizzate*: `https://ritm0.pages.dev`, `http://127.0.0.1:5173`, `http://localhost:5173`
      - *URI di reindirizzamento autorizzati*: `https://ufunjxcxkvitwmeqlmmh.supabase.co/auth/v1/callback`
      - Inserisci Client ID e Client Secret direttamente in *Supabase → Authentication → Providers → Google*.
 
@@ -86,7 +86,7 @@ npm run preview     # Anteprima locale della build statica
 
 - **Backup e ripristino dati**: da **Profilo → Export Excel e Backup JSON ripristinabile** puoi scaricare in qualsiasi momento un export `.xlsx` (protetto da formula-injection) oppure un Backup JSON versionato (`v1`, completo con media privati locali oppure leggero senza media) e ripristinarlo con anteprima e deduplicazione (`Unisci` / `Sostituisci`).
 
-## 4. Pubblicazione statica HTTPS (Cloudflare Pages: `ritmo-bkh.pages.dev`)
+## 4. Pubblicazione statica HTTPS (Cloudflare Pages: `ritm0.pages.dev`)
 
 1. Comando di build: `npm run build` · Directory di output: `dist`
 2. **Variabili ambiente di build su Cloudflare Pages** (*Settings → Variables and Secrets*, Production + Preview):

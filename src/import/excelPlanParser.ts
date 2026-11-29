@@ -17,6 +17,15 @@ import type {
   Unit,
 } from '../domain/types';
 import { readXlsxBuffer, type XlsxSheet, type XlsxWorkbook } from './xlsxReader';
+import {
+  applyManualExcelMapping,
+  buildRawSheetsPreview,
+  parseFlexibleExcelWorkbook,
+  type ManualExcelMappingConfig,
+  type RawSheetPreview,
+} from './flexibleExcelParser';
+
+export type { ManualExcelMappingConfig, RawSheetPreview };
 
 export const EXCEL_PARSER_VERSION = 'ritmo-xlsx-v1';
 
@@ -128,6 +137,14 @@ export interface ParsedGuideProposal {
 
 export interface ExcelImportPreview {
   parser_version: string;
+  import_mode?:
+    | 'structured_ritmo'
+    | 'flexible_matrix'
+    | 'flexible_table'
+    | 'flexible_foods'
+    | 'manual_mapping_needed';
+  import_mode_label?: string;
+  raw_sheets_preview?: RawSheetPreview[];
   file_name: string;
   size_bytes: number;
   sha256_hex: string;
@@ -302,35 +319,76 @@ function mapWeekdayName(raw: string): number {
   return WEEKDAY_NAMES_IT.findIndex((d) => normalizeHeader(d) === norm);
 }
 
+export async function parseExcelWithManualMapping(
+  buffer: ArrayBuffer | Uint8Array,
+  fileName: string,
+  config: ManualExcelMappingConfig,
+): Promise<ExcelImportPreview> {
+  const wb = await readXlsxBuffer(buffer);
+  return applyManualExcelMapping(wb, fileName, config);
+}
+
 /**
- * Parser deterministico completo per il workbook Excel del piano alimentare (nessuna chiamata AI).
- * Legge tutti i 7 fogli, rileva gli header dopo titoli/righe vuote, calcola macro e costi
- * tramite il motore di dominio puro e verifica la coerenza rispetto ai valori cache.
+ * Parser deterministico completo per workbook Excel (.xlsx) di piani alimentari (nessuna chiamata AI).
+ * 1. Se il file segue il formato strutturato Ritmo (fogli Alimenti, Ingredienti, Pasti, Settimana),
+ *    usa il parser ad alta precisione con ricalcolo ingredienti e cross-check cache (I01–I13).
+ * 2. Altrimenti usa automaticamente il parser flessibile multi-layout (griglia settimanale,
+ *    tabella piatta, blocchi verticali, catalogo alimenti su qualsiasi nome foglio) oppure
+ *    espone l'anteprima fogli per mappatura manuale delle colonne, senza mai bloccare l'utente.
  */
 export async function parseExcelMealPlan(
   buffer: ArrayBuffer | Uint8Array,
   fileName: string,
 ): Promise<ExcelImportPreview> {
   const wb = await readXlsxBuffer(buffer);
+
+  // Verifica se il file corrisponde al formato strutturato completo a 4 fogli Ritmo
+  const structuredFoodsSheet = findSheetByName(wb, ['Alimenti', 'Catalogo alimenti']);
+  const structuredIngSheet = findSheetByName(wb, ['Ingredienti']);
+  const structuredRecipesSheet = findSheetByName(wb, ['Pasti', 'Ricette']);
+  const structuredWeekSheet = findSheetByName(wb, ['Settimana', 'Piano']);
+
+  if (
+    !structuredFoodsSheet ||
+    !structuredIngSheet ||
+    !structuredRecipesSheet ||
+    !structuredWeekSheet
+  ) {
+    return parseFlexibleExcelWorkbook(wb, fileName);
+  }
+
+  const foodsHeader = findHeaderRow(structuredFoodsSheet, [
+    (h) => h === 'id' || h === 'codice',
+    (h) => h.includes('alimento'),
+    (h) => h.includes('kcal'),
+  ]);
+  const ingHeader = findHeaderRow(structuredIngSheet, [
+    (h) => h.includes('ricetta'),
+    (h) => h.includes('alimento id') || h === 'id alimento',
+    (h) => h.includes('quantita'),
+  ]);
+  const recipesHeader = findHeaderRow(structuredRecipesSheet, [
+    (h) => h === 'codice' || h === 'id',
+    (h) => h === 'nome',
+    (h) => h.includes('kcal'),
+  ]);
+  const weekHeader = findHeaderRow(structuredWeekSheet, [
+    (h) => h === 'pasto',
+    (h) => h === 'codice',
+    (h) => h.includes('piatto'),
+  ]);
+
+  if (!foodsHeader || !ingHeader || !recipesHeader || !weekHeader) {
+    return parseFlexibleExcelWorkbook(wb, fileName);
+  }
+
   const warnings: string[] = [];
   const headerProvenance: Record<string, number> = {};
 
   // ---------------------------------------------------------------------------
   // 1. ALIMENTI
   // ---------------------------------------------------------------------------
-  const foodsSheet = findSheetByName(wb, ['Alimenti', 'Catalogo alimenti']);
-  if (!foodsSheet) {
-    throw new Error('Foglio "Alimenti" non trovato nel file Excel.');
-  }
-
-  const foodsHeader = findHeaderRow(foodsSheet, [
-    (h) => h === 'id' || h === 'codice',
-    (h) => h.includes('alimento'),
-    (h) => h.includes('kcal'),
-  ]);
-  if (!foodsHeader) {
-    throw new Error('Intestazione del foglio "Alimenti" non riconosciuta.');
-  }
+  const foodsSheet = structuredFoodsSheet;
   headerProvenance[foodsSheet.name] = foodsHeader.rowNumber;
 
   const fColId = findCol(foodsHeader.columns, (h) => h === 'id' || h === 'codice');
@@ -385,19 +443,7 @@ export async function parseExcelMealPlan(
   // ---------------------------------------------------------------------------
   // 2. INGREDIENTI
   // ---------------------------------------------------------------------------
-  const ingSheet = findSheetByName(wb, ['Ingredienti']);
-  if (!ingSheet) {
-    throw new Error('Foglio "Ingredienti" non trovato nel file Excel.');
-  }
-
-  const ingHeader = findHeaderRow(ingSheet, [
-    (h) => h.includes('ricetta'),
-    (h) => h.includes('alimento id') || h === 'id alimento',
-    (h) => h.includes('quantita'),
-  ]);
-  if (!ingHeader) {
-    throw new Error('Intestazione del foglio "Ingredienti" non riconosciuta.');
-  }
+  const ingSheet = structuredIngSheet;
   headerProvenance[ingSheet.name] = ingHeader.rowNumber;
 
   const iColRecipe = findCol(ingHeader.columns, (h) => h === 'ricetta');
@@ -478,19 +524,7 @@ export async function parseExcelMealPlan(
   // ---------------------------------------------------------------------------
   // 3. PASTI / RICETTE
   // ---------------------------------------------------------------------------
-  const recipesSheet = findSheetByName(wb, ['Pasti', 'Ricette']);
-  if (!recipesSheet) {
-    throw new Error('Foglio "Pasti" non trovato nel file Excel.');
-  }
-
-  const recipesHeader = findHeaderRow(recipesSheet, [
-    (h) => h === 'codice' || h === 'id',
-    (h) => h === 'nome',
-    (h) => h.includes('kcal'),
-  ]);
-  if (!recipesHeader) {
-    throw new Error('Intestazione del foglio "Pasti" non riconosciuta.');
-  }
+  const recipesSheet = structuredRecipesSheet;
   headerProvenance[recipesSheet.name] = recipesHeader.rowNumber;
 
   const rColCode = findCol(recipesHeader.columns, (h) => h === 'codice' || h === 'id');
@@ -615,19 +649,7 @@ export async function parseExcelMealPlan(
   // ---------------------------------------------------------------------------
   // 4. SETTIMANA (7 giorni × 5 slot, ignorando righe riepilogo "Totale giornata")
   // ---------------------------------------------------------------------------
-  const weekSheet = findSheetByName(wb, ['Settimana', 'Piano']);
-  if (!weekSheet) {
-    throw new Error('Foglio "Settimana" non trovato nel file Excel.');
-  }
-
-  const weekHeader = findHeaderRow(weekSheet, [
-    (h) => h === 'pasto',
-    (h) => h === 'codice',
-    (h) => h.includes('piatto'),
-  ]);
-  if (!weekHeader) {
-    throw new Error('Intestazione del foglio "Settimana" non riconosciuta.');
-  }
+  const weekSheet = structuredWeekSheet;
   headerProvenance[weekSheet.name] = weekHeader.rowNumber;
 
   const wColSlot = findCol(weekHeader.columns, (h) => h === 'pasto') ?? 0;
@@ -892,6 +914,9 @@ export async function parseExcelMealPlan(
 
   return {
     parser_version: EXCEL_PARSER_VERSION,
+    import_mode: 'structured_ritmo',
+    import_mode_label: 'Formato strutturato Ritmo (alimenti, ricette e piano)',
+    raw_sheets_preview: buildRawSheetsPreview(wb),
     file_name: fileName,
     size_bytes: wb.sizeBytes,
     sha256_hex: wb.sha256Hex,

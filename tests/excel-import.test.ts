@@ -2,7 +2,8 @@ import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseExcelMealPlan } from '../src/import/excelPlanParser';
+import { strToU8, zipSync } from 'fflate';
+import { parseExcelMealPlan, parseExcelWithManualMapping } from '../src/import/excelPlanParser';
 import { readXlsxBuffer } from '../src/import/xlsxReader';
 import { LocalSandboxRepository } from '../src/data/localSandboxRepository';
 import { computeRecipeTotals } from '../src/domain/nutrition';
@@ -239,5 +240,215 @@ describe('Import deterministico Excel originale (I01–I13)', () => {
     await expect(
       readXlsxBuffer(xlsxBytes, { maxDecompressedBytes: 1024 }),
     ).rejects.toThrow(/decompressione|dimensione massima/i);
+  });
+});
+
+function buildSyntheticXlsx(
+  sheets: Array<{ name: string; rows: Array<Array<string | number>> }>,
+): Uint8Array {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const colLetter = (i: number) => String.fromCharCode(65 + i);
+
+  const files: Record<string, Uint8Array> = {
+    '[Content_Types].xml': strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+        sheets
+          .map(
+            (_, idx) =>
+              `<Override PartName="/xl/worksheets/sheet${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+          )
+          .join('') +
+        `</Types>`,
+    ),
+    '_rels/.rels': strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+        `</Relationships>`,
+    ),
+    'xl/workbook.xml': strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<sheets>` +
+        sheets
+          .map((s, idx) => `<sheet name="${esc(s.name)}" sheetId="${idx + 1}" r:id="rId${idx + 1}"/>`)
+          .join('') +
+        `</sheets></workbook>`,
+    ),
+    'xl/_rels/workbook.xml.rels': strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        sheets
+          .map(
+            (_, idx) =>
+              `<Relationship Id="rId${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>`,
+          )
+          .join('') +
+        `</Relationships>`,
+    ),
+  };
+
+  sheets.forEach((s, idx) => {
+    const rowsXml = s.rows
+      .map((row, rIdx) => {
+        const rNum = rIdx + 1;
+        const cells = row
+          .map((val, cIdx) => {
+            const ref = `${colLetter(cIdx)}${rNum}`;
+            if (typeof val === 'number') return `<c r="${ref}"><v>${val}</v></c>`;
+            return `<c r="${ref}" t="inlineStr"><is><t>${esc(String(val))}</t></is></c>`;
+          })
+          .join('');
+        return `<row r="${rNum}">${cells}</row>`;
+      })
+      .join('');
+    files[`xl/worksheets/sheet${idx + 1}.xml`] = strToU8(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowsXml}</sheetData></worksheet>`,
+    );
+  });
+
+  return zipSync(files);
+}
+
+describe('Import flessibile Excel generici (qualsiasi nome foglio, senza foglio "Alimenti")', () => {
+  it('Riconosce automaticamente una griglia settimanale (Lun..Dom × Colazione..Cena) su foglio "Dieta_Marco" senza foglio Alimenti', async () => {
+    const bytes = buildSyntheticXlsx([
+      {
+        name: 'Dieta_Marco',
+        rows: [
+          ['Piano alimentare settimanale'],
+          ['Pasto', 'Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'],
+          [
+            'Colazione',
+            'Yogurt greco 170g + avena 40g (340 kcal)',
+            'Yogurt greco 170g + avena 40g (340 kcal)',
+            'Pane integrale 60g + ricotta 80g',
+            'Yogurt greco 170g + avena 40g (340 kcal)',
+            'Pane integrale 60g + ricotta 80g',
+            'Pancake avena',
+            'Latte e fette biscottate',
+          ],
+          [
+            'Pranzo',
+            'Pasta integrale 80g + pollo 150g (580 kcal)',
+            'Riso basmati 80g + tonno 120g',
+            'Pasta integrale 80g + pollo 150g (580 kcal)',
+            'Farro 80g + salmone 130g',
+            'Riso basmati 80g + tonno 120g',
+            'Insalatona con uova',
+            'Pranzo libero',
+          ],
+          [
+            'Cena',
+            'Merluzzo 200g + patate 200g',
+            'Tacchino 180g + verdure',
+            'Uova 2 + pane 50g',
+            'Merluzzo 200g + patate 200g',
+            'Pizza margherita',
+            'Salmone 150g + riso 60g',
+            'Minestrone + legumi',
+          ],
+        ],
+      },
+    ]);
+
+    const preview = await parseExcelMealPlan(bytes, 'Dieta_Marco.xlsx');
+    expect(preview.import_mode).toBe('flexible_matrix');
+    expect(preview.counts.foods).toBe(0);
+    expect(preview.counts.template_days).toBe(7);
+    expect(preview.counts.planned_meal_occurrences).toBe(21);
+    expect(preview.counts.consumed_meals_created).toBe(0);
+
+    // Kcal esplicite lette dove presenti; mai inventate dove assenti
+    const withKcal = preview.recipes.find((r) => r.name.includes('340 kcal'));
+    expect(withKcal?.manual_kcal).toBe(340);
+    const withoutKcal = preview.recipes.find((r) => r.name.includes('ricotta'));
+    expect(withoutKcal?.manual_kcal).toBeNull();
+
+    // Verifica salvataggio end-to-end su repository senza foglio Alimenti
+    const repo = new LocalSandboxRepository();
+    const uid = `flex-user-${generateUuid()}`;
+    await clearUserLocalCache(uid);
+    const saved = await repo.confirmExcelImport(uid, generateUuid(), preview, {
+      weekStartDate: '2026-11-30',
+      importCatalog: true,
+      importPlan: true,
+      applyProposedTarget: false,
+    });
+    expect(saved.planned_meals_count).toBe(21);
+    expect(saved.recipes_count).toBeGreaterThan(0);
+    const ds = await repo.loadDataset(uid);
+    expect(ds.plannedMeals).toHaveLength(21);
+    await clearUserLocalCache(uid);
+  });
+
+  it('Riconosce automaticamente una tabella piatta di pasti (Giorno / Pasto / Descrizione / Quantità / kcal) combinando righe dello stesso slot', async () => {
+    const bytes = buildSyntheticXlsx([
+      {
+        name: 'Menu_Settimana',
+        rows: [
+          ['Giorno', 'Pasto', 'Descrizione', 'Quantità', 'kcal'],
+          ['Lunedì', 'Colazione', 'Latte parzialmente scremato', '250 ml', 115],
+          ['Lunedì', 'Colazione', 'Fiocchi di avena', '50 g', 185],
+          ['Lunedì', 'Pranzo', 'Riso e petto di pollo', '1 porzione', 520],
+          ['Martedì', 'Cena', 'Salmone al forno con zucchine', '180 g', 410],
+        ],
+      },
+    ]);
+
+    const preview = await parseExcelMealPlan(bytes, 'Menu_Settimana.xlsx');
+    expect(preview.import_mode).toBe('flexible_table');
+    expect(preview.counts.template_days).toBe(2);
+    expect(preview.counts.planned_meal_occurrences).toBe(3); // Lun colazione combinata (300 kcal), Lun pranzo (520), Mar cena (410)
+    const lunColazione = preview.recipes.find((r) => r.category === 'Colazione');
+    expect(lunColazione?.manual_kcal).toBe(300);
+  });
+
+  it('Riconosce un foglio generico "Foglio1" con soli alimenti e supporta mappatura manuale per fogli con intestazioni non standard', async () => {
+    const foodsOnlyBytes = buildSyntheticXlsx([
+      {
+        name: 'Foglio1',
+        rows: [
+          ['Nome', 'kcal/100', 'Proteine', 'Carboidrati', 'Grassi'],
+          ['Petto di pollo', 110, 23, 0, 1.5],
+          ['Riso basmati', 350, 8, 77, 0.7],
+        ],
+      },
+    ]);
+    const foodsPreview = await parseExcelMealPlan(foodsOnlyBytes, 'MieiCibi.xlsx');
+    expect(foodsPreview.import_mode).toBe('flexible_foods');
+    expect(foodsPreview.counts.foods).toBe(2);
+
+    // Foglio completamente custom -> non lancia errore, propone mappatura manuale
+    const customBytes = buildSyntheticXlsx([
+      {
+        name: 'FoglioCustom',
+        rows: [
+          ['ColA', 'ColB', 'ColC'],
+          ['Lun', 'Pranzo', 'Pasta al pesto 80g'],
+          ['Mar', 'Cena', 'Orata al forno 200g'],
+        ],
+      },
+    ]);
+    const customPreview = await parseExcelMealPlan(customBytes, 'Custom.xlsx');
+    expect(customPreview.import_mode).toBe('manual_mapping_needed');
+    expect(customPreview.raw_sheets_preview?.[0].sheetName).toBe('FoglioCustom');
+
+    const mapped = await parseExcelWithManualMapping(customBytes, 'Custom.xlsx', {
+      sheetName: 'FoglioCustom',
+      mode: 'weekly_plan',
+      headerRowNumber: 1,
+      dayCol: 0,
+      slotCol: 1,
+      titleCol: 2,
+    });
+    expect(mapped.counts.planned_meal_occurrences).toBe(2);
+    expect(mapped.counts.recipes).toBe(2);
   });
 });
